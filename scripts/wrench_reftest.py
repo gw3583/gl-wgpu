@@ -11,7 +11,8 @@ runs/wrench/<label>/ (summary.txt, results.tsv, logs/).
 
 PATH is a Firefox checkout (or set GL_WGPU_FIREFOX). `build` applies
 patches/wrench-gl-wgpu.patch to its gfx/wr/wrench, pointing the new
-dependency at this repository, and builds wrench into target/wrench here.
+dependency at this repository, updates a few entries of gfx/wr/Cargo.lock
+that are older than wgpu accepts, and builds wrench into target/wrench here.
 Wrench is run like the CI headless configuration (`--no-scissor --headless`,
 1920x1080, scale 1.0).
 """
@@ -30,6 +31,7 @@ TARGET = ROOT / "target" / "wrench"
 DEFAULT_BIN = TARGET / "release" / "wrench"
 PATCH = ROOT / "patches" / "wrench-gl-wgpu.patch"
 PATCH_DEP_PATH = "../../gl-wgpu/gleam"
+LOCK_UPDATES = ["cfg_aliases", "scopeguard", "wasm-bindgen", "wasm-bindgen-futures", "js-sys", "web-sys"]
 WRENCH_DIR = None
 
 
@@ -58,6 +60,8 @@ def cmd_build(args):
     elif apply("--check"):
         apply()
         print(f"applied {PATCH.name} to {firefox}")
+        # gfx/wr/Cargo.lock pins older versions of these than wgpu accepts.
+        subprocess.run(["cargo", "update", *(f"-p{p}" for p in LOCK_UPDATES)], cwd=WRENCH_DIR)
     else:
         sys.exit(f"{PATCH.name} does not apply to {firefox}")
     env = dict(os.environ, CARGO_TARGET_DIR=str(TARGET))
