@@ -1,0 +1,11 @@
+[package]
+name = "gl-wgpu-gleam"
+version = "0.1.0"
+description = "gleam::Gl adapter over gl-wgpu-core"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gl-wgpu-core.workspace = true
+gleam = "0.16"

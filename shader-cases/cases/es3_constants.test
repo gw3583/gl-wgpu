@@ -1,0 +1,268 @@
+group es3_constants "Constant folding of ES 3.00 built-ins, compared with run-time results"
+	case mixb
+		version 300 es
+		values { input float in0 = [ 1.0 ]; output float out0 = [ 1.0 ]; }
+		both ""
+			#version 300 es
+			precision highp float;
+			precision highp int;
+			${DECLARATIONS}
+			void main()
+			{
+				${SETUP}
+				const vec2 c = mix(vec2(1.0,2.0), vec2(3.0,4.0), bvec2(true,false));
+				vec2 d = vec2(3.0, 2.0);
+				vec2 r = mix(vec2(1.0,2.0), vec2(3.0,4.0), bvec2(true,false));
+				out0 = (c == d && r == d) ? in0 : 0.0;
+				${OUTPUT}
+			}
+		""
+	end
+	case mixf
+		version 300 es
+		values { input float in0 = [ 1.0 ]; output float out0 = [ 1.0 ]; }
+		both ""
+			#version 300 es
+			precision highp float;
+			precision highp int;
+			${DECLARATIONS}
+			void main()
+			{
+				${SETUP}
+				const float c = mix(1.0, 3.0, true);
+				float d = 3.0;
+				float r = mix(1.0, 3.0, true);
+				out0 = (c == d && r == d) ? in0 : 0.0;
+				${OUTPUT}
+			}
+		""
+	end
+	case packs
+		version 300 es
+		values { input float in0 = [ 1.0 ]; output float out0 = [ 1.0 ]; }
+		both ""
+			#version 300 es
+			precision highp float;
+			precision highp int;
+			${DECLARATIONS}
+			void main()
+			{
+				${SETUP}
+				const uint c = packSnorm2x16(vec2(-1.0, 0.5));
+				uint d = 1073774593u;
+				uint r = packSnorm2x16(vec2(-1.0, 0.5));
+				out0 = (c == d && r == d) ? in0 : 0.0;
+				${OUTPUT}
+			}
+		""
+	end
+	case packu
+		version 300 es
+		values { input float in0 = [ 1.0 ]; output float out0 = [ 1.0 ]; }
+		both ""
+			#version 300 es
+			precision highp float;
+			precision highp int;
+			${DECLARATIONS}
+			void main()
+			{
+				${SETUP}
+				const uint c = packUnorm2x16(vec2(1.0, 0.25));
+				uint d = 1073807359u;
+				uint r = packUnorm2x16(vec2(1.0, 0.25));
+				out0 = (c == d && r == d) ? in0 : 0.0;
+				${OUTPUT}
+			}
+		""
+	end
+	case packh
+		version 300 es
+		values { input float in0 = [ 1.0 ]; output float out0 = [ 1.0 ]; }
+		both ""
+			#version 300 es
+			precision highp float;
+			precision highp int;
+			${DECLARATIONS}
+			void main()
+			{
+				${SETUP}
+				const uint c = packHalf2x16(vec2(1.0, -2.0));
+				uint d = 3221240832u;
+				uint r = packHalf2x16(vec2(1.0, -2.0));
+				out0 = (c == d && r == d) ? in0 : 0.0;
+				${OUTPUT}
+			}
+		""
+	end
+	case unps
+		version 300 es
+		values { input float in0 = [ 1.0 ]; output float out0 = [ 1.0 ]; }
+		both ""
+			#version 300 es
+			precision highp float;
+			precision highp int;
+			${DECLARATIONS}
+			void main()
+			{
+				${SETUP}
+				const vec2 c = unpackSnorm2x16(1073774593u);
+				vec2 d = vec2(-1.0, 16384.0 / 32767.0);
+				vec2 r = unpackSnorm2x16(1073774593u);
+				out0 = (c == d && r == d) ? in0 : 0.0;
+				${OUTPUT}
+			}
+		""
+	end
+	case unpu
+		version 300 es
+		values { input float in0 = [ 1.0 ]; output float out0 = [ 1.0 ]; }
+		both ""
+			#version 300 es
+			precision highp float;
+			precision highp int;
+			${DECLARATIONS}
+			void main()
+			{
+				${SETUP}
+				const vec2 c = unpackUnorm2x16(1073807359u);
+				vec2 d = vec2(1.0, 16384.0 / 65535.0);
+				vec2 r = unpackUnorm2x16(1073807359u);
+				out0 = (c == d && r == d) ? in0 : 0.0;
+				${OUTPUT}
+			}
+		""
+	end
+	case unph
+		version 300 es
+		values { input float in0 = [ 1.0 ]; output float out0 = [ 1.0 ]; }
+		both ""
+			#version 300 es
+			precision highp float;
+			precision highp int;
+			${DECLARATIONS}
+			void main()
+			{
+				${SETUP}
+				const vec2 c = unpackHalf2x16(3221240832u);
+				vec2 d = vec2(1.0, -2.0);
+				vec2 r = unpackHalf2x16(3221240832u);
+				out0 = (c == d && r == d) ? in0 : 0.0;
+				${OUTPUT}
+			}
+		""
+	end
+	case det4
+		version 300 es
+		values { input float in0 = [ 1.0 ]; output float out0 = [ 1.0 ]; }
+		both ""
+			#version 300 es
+			precision highp float;
+			precision highp int;
+			${DECLARATIONS}
+			void main()
+			{
+				${SETUP}
+				const float c = determinant(mat4(2.0));
+				float d = 16.0;
+				float r = determinant(mat4(2.0));
+				out0 = (c == d && r == d) ? in0 : 0.0;
+				${OUTPUT}
+			}
+		""
+	end
+	case inv2
+		version 300 es
+		values { input float in0 = [ 1.0 ]; output float out0 = [ 1.0 ]; }
+		both ""
+			#version 300 es
+			precision highp float;
+			precision highp int;
+			${DECLARATIONS}
+			void main()
+			{
+				${SETUP}
+				const mat2 c = inverse(mat2(2.0, 0.0, 0.0, 4.0));
+				mat2 d = mat2(0.5, 0.0, 0.0, 0.25);
+				mat2 r = inverse(mat2(2.0, 0.0, 0.0, 4.0));
+				out0 = (c == d && r == d) ? in0 : 0.0;
+				${OUTPUT}
+			}
+		""
+	end
+	case inv3
+		version 300 es
+		values { input float in0 = [ 1.0 ]; output float out0 = [ 1.0 ]; }
+		both ""
+			#version 300 es
+			precision highp float;
+			precision highp int;
+			${DECLARATIONS}
+			void main()
+			{
+				${SETUP}
+				const mat3 c = inverse(mat3(2.0));
+				mat3 d = mat3(0.5);
+				mat3 r = inverse(mat3(2.0));
+				out0 = (c == d && r == d) ? in0 : 0.0;
+				${OUTPUT}
+			}
+		""
+	end
+	case inv4
+		version 300 es
+		values { input float in0 = [ 1.0 ]; output float out0 = [ 1.0 ]; }
+		both ""
+			#version 300 es
+			precision highp float;
+			precision highp int;
+			${DECLARATIONS}
+			void main()
+			{
+				${SETUP}
+				const mat4 c = inverse(mat4(1.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 1.0, 2.0, 3.0, 1.0));
+				mat4 d = mat4(1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.25, 0.0, -1.0, -1.0, -0.75, 1.0);
+				mat4 r = inverse(mat4(1.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 1.0, 2.0, 3.0, 1.0));
+				out0 = (c == d && r == d) ? in0 : 0.0;
+				${OUTPUT}
+			}
+		""
+	end
+	case outer
+		version 300 es
+		values { input float in0 = [ 1.0 ]; output float out0 = [ 1.0 ]; }
+		both ""
+			#version 300 es
+			precision highp float;
+			precision highp int;
+			${DECLARATIONS}
+			void main()
+			{
+				${SETUP}
+				const mat3x2 c = outerProduct(vec2(1.0, 2.0), vec3(3.0, 4.0, 5.0));
+				mat3x2 d = mat3x2(3.0, 6.0, 4.0, 8.0, 5.0, 10.0);
+				mat3x2 r = outerProduct(vec2(1.0, 2.0), vec3(3.0, 4.0, 5.0));
+				out0 = (c == d && r == d) ? in0 : 0.0;
+				${OUTPUT}
+			}
+		""
+	end
+	case negu
+		version 300 es
+		values { input float in0 = [ 1.0 ]; output float out0 = [ 1.0 ]; }
+		both ""
+			#version 300 es
+			precision highp float;
+			precision highp int;
+			${DECLARATIONS}
+			void main()
+			{
+				${SETUP}
+				const uvec2 c = -uvec2(1u, 2u);
+				uvec2 d = uvec2(4294967295u, 4294967294u);
+				uvec2 r = -uvec2(uint(in0), uint(in0) + 1u);
+				out0 = (c == d && r == d) ? in0 : 0.0;
+				${OUTPUT}
+			}
+		""
+	end
+end

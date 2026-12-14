@@ -1,0 +1,10 @@
+[package]
+name = "gl-wgpu-glsl"
+version = "0.1.0"
+description = "GLSL ES 1.00/3.00 frontend and linker producing naga IR"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+naga.workspace = true

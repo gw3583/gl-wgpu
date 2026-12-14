@@ -1,0 +1,13 @@
+[package]
+name = "gl-wgpu-egl"
+version = "0.1.0"
+description = "C ABI for GLES 2/3 and a minimal EGL over gl-wgpu-core"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+gl-wgpu-core.workspace = true

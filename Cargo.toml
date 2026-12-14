@@ -1,0 +1,20 @@
+[workspace]
+members = [
+    "core",
+    "egl",
+    "gleam",
+    "glsl",
+    "shader-cases",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "MPL-2.0"
+publish = false
+
+[workspace.dependencies]
+naga = { git = "https://github.com/gfx-rs/wgpu", rev = "bce463b5194ae1b28e05c1b7afc90af586df9210" }
+wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "bce463b5194ae1b28e05c1b7afc90af586df9210", default-features = false }
+gl-wgpu-core = { path = "core" }
+gl-wgpu-glsl = { path = "glsl" }

@@ -1,0 +1,233 @@
+group resources "Textures and uniform blocks against the runner's fixed textures"
+
+	case tex2d_basic
+		version 300 es
+		values
+		{
+			input float in0 = [ 1.0 ];
+			output vec4 out0 = [ vec4(1.0, 0.0, 0.0, 1.0) ];
+			output vec4 out1 = [ vec4(0.502, 0.502, 0.0, 1.0) ];
+			output vec4 out2 = [ vec4(1.0, 1.0, 0.0, 1.0) ];
+			output vec4 out3 = [ vec4(1.0, 1.0, 0.0, 1.0) ];
+			output vec4 out4 = [ vec4(1.0, 0.0, 0.0, 1.0) ];
+			output vec4 out5 = [ vec4(0.502, 0.502, 0.0, 1.0) ];
+			output ivec4 out6 = [ ivec4(2, 2, 1, 1) ];
+		}
+		both ""
+			#version 300 es
+			precision highp float;
+			precision highp int;
+			uniform sampler2D t;
+			${DECLARATIONS}
+			void main()
+			{
+				${SETUP}
+				out0 = texture(t, vec2(0.75, 0.25)) * in0;
+				out1 = textureLod(t, vec2(0.25), 1.0);
+				out2 = texelFetch(t, ivec2(1, 1), 0) + texelFetchOffset(t, ivec2(0, 1), 0, ivec2(1, 0)) * 0.0;
+				out3 = textureOffset(t, vec2(0.25, 0.25), ivec2(1, 1));
+				out4 = textureProj(t, vec3(1.5, 0.5, 2.0)) * 0.5 + textureProj(t, vec4(1.5, 0.5, 9.0, 2.0)) * 0.5;
+				out5 = textureGrad(t, vec2(0.25), vec2(1.0, 0.0), vec2(0.0, 1.0));
+				out6 = ivec4(textureSize(t, 0), textureSize(t, 1));
+				${OUTPUT}
+			}
+		""
+	end
+
+	case sampler_arrays_and_structs
+		version 300 es
+		values
+		{
+			input int in0 = [ 1 ];
+			output vec4 out0 = [ vec4(0.0, 0.0, 0.1255, 1.0) ];
+			output vec4 out1 = [ vec4(0.0, 0.0, 0.1882, 1.0) ];
+			output vec4 out2 = [ vec4(0.0, 0.0, 0.0627, 1.0) ];
+		}
+		both ""
+			#version 300 es
+			precision highp float;
+			precision highp int;
+			struct S { float f; sampler2D s; };
+			uniform S st;
+			uniform sampler2D ta[3];
+			${DECLARATIONS}
+			vec4 viaParam(S x) { return texture(x.s, vec2(0.25)); }
+			vec4 viaArray(sampler2D a[3]) { return texture(a[2], vec2(0.25)); }
+			void main()
+			{
+				${SETUP}
+				out0 = texture(ta[1], vec2(0.25));
+				out1 = viaArray(ta);
+				out2 = viaParam(st) * float(in0) + vec4(0.0, 0.0, st.f, 0.0) - texture(st.s, vec2(0.25)) + texture(ta[0], vec2(0.25));
+				${OUTPUT}
+			}
+		""
+	end
+
+	case array_3d_cube
+		version 300 es
+		values
+		{
+			input float in0 = [ 1.0 ];
+			output vec4 out0 = [ vec4(1.0, 0.0, 0.0, 0.8745) ];
+			output vec4 out1 = [ vec4(0.0, 1.0, 0.0627, 0.8745) ];
+			output vec4 out2 = [ vec4(0.0, 0.0, 0.1255, 1.0) ];
+			output vec4 out3 = [ vec4(1.0, 1.0, 0.1255, 0.8745) ];
+			output vec4 out4 = [ vec4(1.0, 1.0, 0.1255, 0.749) ];
+		}
+		both ""
+			#version 300 es
+			precision highp float;
+			precision highp int;
+			uniform highp sampler2DArray a;
+			uniform highp sampler3D t3;
+			uniform samplerCube c;
+			${DECLARATIONS}
+			void main()
+			{
+				${SETUP}
+				out0 = texture(a, vec3(0.75, 0.25, 1.0)) * in0;
+				out1 = texture(t3, vec3(0.25, 0.75, 0.75));
+				out2 = texture(c, vec3(1.0, 0.5, 0.5));
+				out3 = texture(c, vec3(-1.0, -0.5, 0.5));
+				out4 = texture(c, vec3(0.5, 1.0, 0.5));
+				${OUTPUT}
+			}
+		""
+	end
+
+	case integer_textures
+		version 300 es
+		values
+		{
+			input int in0 = [ 1 ];
+			output ivec4 out0 = [ ivec4(1, 1, 0, 1) ];
+			output ivec4 out1 = [ ivec4(5, 5, 0, 1) ];
+			output uvec4 out2 = [ uvec4(1, 0, 1, 2) ];
+		}
+		both ""
+			#version 300 es
+			precision highp float;
+			precision highp int;
+			uniform highp isampler2D it;
+			uniform highp usampler3D u3;
+			${DECLARATIONS}
+			void main()
+			{
+				${SETUP}
+				out0 = texture(it, vec2(0.75, 0.75)) * in0;
+				out1 = textureLod(it, vec2(0.75, 0.75), 1.0);
+				out2 = texelFetch(u3, ivec3(1, 0, 1), 0);
+				${OUTPUT}
+			}
+		""
+	end
+
+	case shadow
+		version 300 es
+		values
+		{
+			input float in0 = [ 1.0 ];
+			output float out0 = [ 0.0 ];
+			output float out1 = [ 1.0 ];
+			output float out2 = [ 1.0 ];
+		}
+		both ""
+			#version 300 es
+			precision highp float;
+			precision highp int;
+			uniform highp sampler2DShadow d;
+			${DECLARATIONS}
+			void main()
+			{
+				${SETUP}
+				out0 = texture(d, vec3(0.25, 0.5, 0.5)) * in0;
+				out1 = texture(d, vec3(0.75, 0.5, 0.5));
+				out2 = textureProj(d, vec4(1.5, 0.5, 1.0, 2.0));
+				${OUTPUT}
+			}
+		""
+	end
+
+	case es100_texture_functions
+		values
+		{
+			input float in0 = [ 1.0 ];
+			output vec4 out0 = [ vec4(1.0, 0.0, 0.0, 1.0) ];
+			output vec4 out1 = [ vec4(0.0, 0.0, 0.0, 1.0) ];
+		}
+		both ""
+			precision mediump float;
+			uniform sampler2D t;
+			uniform samplerCube c;
+			${DECLARATIONS}
+			void main()
+			{
+				${SETUP}
+				out0 = texture2D(t, vec2(0.75, 0.25)) * in0 * 0.5 + texture2DProj(t, vec3(1.5, 0.5, 2.0)) * 0.5;
+				out1 = textureCube(c, vec3(1.0, 0.5, 0.5)) - vec4(0.0, 0.0, 0.0627, 0.0);
+				${OUTPUT}
+			}
+		""
+	end
+
+	case uniform_blocks
+		version 300 es
+		values
+		{
+			uniform mat3 m = [ mat3(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0) ];
+			uniform mat2x3 r = [ mat2x3(1.0, 2.0, 3.0, 4.0, 5.0, 6.0) ];
+			uniform float f = [ 2.5 ];
+			uniform bool b = [ true ];
+			uniform vec3 v = [ vec3(1.0, 2.0, 3.0) ];
+			uniform mat2 m2 = [ mat2(1.0, 2.0, 3.0, 4.0) ];
+			input float in0 = [ 1.0 ];
+			output vec3 out0 = [ vec3(30.0, 36.0, 42.0) ];
+			output vec3 out1 = [ vec3(4.0, 5.0, 6.0) ];
+			output float out2 = [ 3.5 ];
+			output vec2 out3 = [ vec2(3.0, 4.0) ];
+		}
+		both ""
+			#version 300 es
+			precision highp float;
+			precision highp int;
+			layout(std140) uniform Data { mat3 m; layout(row_major) mat2x3 r; float f[2]; bool b; vec3 v; mat2 m2; };
+			${DECLARATIONS}
+			void main()
+			{
+				${SETUP}
+				out0 = m * v * in0;
+				out1 = r[1];
+				out2 = f[0] + f[1] + (b ? 1.0 : 0.0);
+				out3 = m2[1];
+				${OUTPUT}
+			}
+		""
+	end
+
+	case row_major_default_and_arrays
+		version 300 es
+		values
+		{
+			uniform mat3x2 mm = [ mat3x2(1.0, 2.0, 3.0, 4.0, 5.0, 6.0) ];
+			uniform vec2 va = [ vec2(7.0, 8.0) ];
+			input float in0 = [ 1.0 ];
+			output vec2 out0 = [ vec2(22.0, 28.0) ];
+			output vec2 out1 = [ vec2(7.0, 8.0) ];
+		}
+		both ""
+			#version 300 es
+			precision highp float;
+			uniform mat3x2 mm;
+			uniform vec2 va[2];
+			${DECLARATIONS}
+			void main()
+			{
+				${SETUP}
+				out0 = mm * vec3(1.0, 2.0, 3.0) * in0;
+				out1 = va[0] + va[1];
+				${OUTPUT}
+			}
+		""
+	end
+end

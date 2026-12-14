@@ -1,0 +1,82 @@
+diff --git a/gfx/wr/wrench/Cargo.toml b/gfx/wr/wrench/Cargo.toml
+index 18c2bf79b353..b0a7ef74150a 100644
+--- a/gfx/wr/wrench/Cargo.toml
++++ b/gfx/wr/wrench/Cargo.toml
+@@ -32,6 +32,7 @@ winit = "0.30"
+ serde = { version = "1.0", features = ["derive"] }
+ semver = "1.0.12"
+ swgl = { path = "../swgl", optional = true }
++gl-wgpu-gleam = { path = "../../gl-wgpu/gleam", optional = true }
+ tracy-rs = "0.1.2"
+ 
+ [dependencies.image]
+@@ -47,6 +48,7 @@ core-foundation = "0.9"
+ default = [ "env_logger" ]
+ headless = [ "osmesa-sys", "osmesa-src" ]
+ software = [ "swgl", "webrender/sw_compositor" ]
++gl-wgpu = [ "gl-wgpu-gleam" ]
+ debugger = [ "webrender/debugger" ]
+ 
+ [target.'cfg(target_os = "windows")'.dependencies]
+diff --git a/gfx/wr/wrench/src/args.yaml b/gfx/wr/wrench/src/args.yaml
+index ba7f1b20243e..dfb21d325dbe 100644
+--- a/gfx/wr/wrench/src/args.yaml
++++ b/gfx/wr/wrench/src/args.yaml
+@@ -42,6 +42,9 @@ args:
+   - software:
+       long: software
+       help: Enable software rendering
++  - gl_wgpu:
++      long: gl-wgpu
++      help: Render through gl-wgpu, OpenGL ES on wgpu (requires --headless and the gl-wgpu feature)
+   - sw_compositor:
+       long: sw-compositor
+       help: Composite picture cache tiles with the software compositor (requires --software)
+diff --git a/gfx/wr/wrench/src/main.rs b/gfx/wr/wrench/src/main.rs
+index d38da6430a70..cddc02d0484a 100644
+--- a/gfx/wr/wrench/src/main.rs
++++ b/gfx/wr/wrench/src/main.rs
+@@ -376,6 +376,16 @@ fn make_software_context() -> swgl::Context {
+     panic!("software feature not enabled")
+ }
+ 
++#[cfg(all(feature = "gl-wgpu", not(target_os = "android")))]
++fn make_gl_wgpu_context(size: DeviceIntSize) -> Rc<dyn gl::Gl> {
++    gl_wgpu_gleam::GlWgpu::new(size.width, size.height).expect("failed to create gl-wgpu context")
++}
++
++#[cfg(all(not(feature = "gl-wgpu"), not(target_os = "android")))]
++fn make_gl_wgpu_context(_size: DeviceIntSize) -> Rc<dyn gl::Gl> {
++    panic!("gl-wgpu feature not enabled")
++}
++
+ /// Create a windowed GL context using glutin 0.32 + glutin-winit.
+ /// For GlThenGles, use make_window_with_fallback instead.
+ fn make_window(
+@@ -1400,6 +1410,7 @@ fn run(event_loop: EventLoop<()>, args: clap::ArgMatches) -> i32 {
+ 
+ #[cfg(not(target_os = "android"))]
+ fn run_headless(args: clap::ArgMatches) -> i32 {
++    let gl_wgpu = args.is_present("gl_wgpu");
+     let mut app = build_app(args, None);
+ 
+     assert!(app.headless, "run_headless called without --headless");
+@@ -1412,6 +1423,8 @@ fn run_headless(args: clap::ArgMatches) -> i32 {
+         { Rc::new(*sw_ctx) }
+         #[cfg(not(feature = "software"))]
+         { unreachable!() }
++    } else if gl_wgpu {
++        make_gl_wgpu_context(app.size)
+     } else {
+         match gl::GlType::default() {
+             gl::GlType::Gl => unsafe {
+@@ -1572,6 +1585,9 @@ pub fn main() {
+     }
+ 
+     let args = parse_args();
++    if args.is_present("gl_wgpu") && !args.is_present("headless") {
++        panic!("--gl-wgpu requires --headless");
++    }
+     let exit_code = if args.is_present("headless") {
+         run_headless(args)
+     } else {

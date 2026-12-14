@@ -1,0 +1,16 @@
+[package]
+name = "shader-cases"
+version = "0.1.0"
+description = "Parser and runner for dEQP shader-library .test files"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gl-wgpu-glsl.workspace = true
+naga.workspace = true
+pollster = "0.4"
+wgpu = { workspace = true, features = ["std", "vulkan", "naga-ir"] }
+
+[dev-dependencies]
+naga = { workspace = true, features = ["wgsl-in"] }
