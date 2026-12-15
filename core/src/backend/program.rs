@@ -27,7 +27,9 @@ pub(crate) struct GpuProgram {
     /// The capturing vertex entry point, when the device can run it.
     pub tf_entry: Option<String>,
     pub layout: wgpu::PipelineLayout,
-    pub groups: Vec<(wgpu::BindGroupLayout, Vec<(u32, BindingKind)>)>,
+    /// Per group: the layout and, per binding, its kind and whether it is a
+    /// uniform buffer with a dynamic offset.
+    pub groups: Vec<(wgpu::BindGroupLayout, Vec<(u32, BindingKind, bool)>)>,
     /// The layout entries of `groups`, for layout variants.
     pub group_entries: Vec<Vec<wgpu::BindGroupLayoutEntry>>,
     /// Fragment output locations the shader writes, with their scalar kind.
@@ -195,6 +197,23 @@ impl Gpu {
             );
         }
 
+        // Per-draw uniform data lives in the transient arena at a different
+        // offset for every draw; dynamic offsets keep the bind group the same.
+        let mut dynamic_left = self.limits.max_dynamic_uniform_buffers_per_pipeline_layout;
+        for (entry, _) in groups.values_mut().flat_map(|g| g.values_mut()) {
+            if let wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset,
+                ..
+            } = &mut entry.ty
+            {
+                if dynamic_left > 0 {
+                    *has_dynamic_offset = true;
+                    dynamic_left -= 1;
+                }
+            }
+        }
+
         let device = self.dev.device.clone();
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let vertex = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -219,7 +238,13 @@ impl Gpu {
             let entries = groups.remove(&g).unwrap_or_default();
             let layout_entries: Vec<_> = entries.values().map(|(e, _)| *e).collect();
             group_entries.push(layout_entries.clone());
-            let kinds = entries.iter().map(|(b, (_, k))| (*b, *k)).collect();
+            let kinds = entries
+                .iter()
+                .map(|(b, (e, k))| {
+                    let dynamic = matches!(e.ty, wgpu::BindingType::Buffer { has_dynamic_offset: true, .. });
+                    (*b, *k, dynamic)
+                })
+                .collect();
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: None,
                 entries: &layout_entries,

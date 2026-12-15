@@ -1,9 +1,16 @@
 use std::ops::Range;
 
-use crate::backend::{Gpu, GpuBuffer};
+use crate::backend::{Gpu, GpuBuffer, Transient};
 use crate::gl;
 use crate::store::Key;
 use crate::{Context, GlError};
+
+/// Largest buffer a draw may read from a copy in the transient arena.
+const STREAM_MAX: usize = 1 << 20;
+
+/// Above this size a small update to an idle GPU copy is written in place
+/// rather than copying the whole buffer to the arena.
+const PATCH_MIN: usize = 1 << 16;
 
 /// A `glMapBufferRange` mapping.
 #[derive(Clone, Copy, Debug)]
@@ -14,16 +21,25 @@ pub(crate) struct Mapping {
 }
 
 /// A GL buffer object. The data is kept on the CPU (index scans, vertex
-/// format conversion, client reads and mapping need it) and mirrored to a
-/// wgpu buffer lazily.
+/// format conversion, client reads and mapping need it). Draws read it from
+/// one of two GPU copies, made lazily: a wgpu buffer of its own (`gpu`), or
+/// a copy in the transient arena (`stream`) for data that changes between
+/// draws, which costs no wgpu buffer and no staging write per draw.
 #[derive(Default)]
 pub(crate) struct Buffer {
     pub data: Vec<u8>,
     pub usage: u32,
     pub gpu: Option<GpuBuffer>,
+    /// Bytes of `data` that `gpu` does not have yet.
     dirty: Option<Range<usize>>,
-    /// Cache of the largest index for `(type, offset, count)` lookups.
-    pub max_index_cache: Vec<((u32, usize, usize), u32)>,
+    /// A copy of the current `data` in the transient arena. Kept after the
+    /// arena recycles it, as a sign that the data stopped changing.
+    stream: Option<Transient>,
+    /// Draws since one last found the data unchanged.
+    uploads: u8,
+    /// Index lists prepared from the data for draws; cleared when the data
+    /// changes.
+    pub index_cache: Vec<crate::draw::IndexCacheEntry>,
     pub mapping: Option<Mapping>,
     /// The GPU copy was written by transform feedback after `data` was last
     /// synced.
@@ -48,11 +64,58 @@ impl Buffer {
     }
 
     pub fn mark_dirty(&mut self, range: Range<usize>) {
-        self.max_index_cache.clear();
+        self.index_cache.clear();
+        self.stream = None;
         self.dirty = Some(match self.dirty.take() {
             Some(d) => d.start.min(range.start)..d.end.max(range.end),
             None => range,
         });
+    }
+
+    /// `data` was replaced from the GPU copy, or the GPU copy was written.
+    pub fn forget_stream(&mut self) {
+        self.stream = None;
+    }
+
+    /// Makes a GPU copy of the data available to a draw recorded next: the
+    /// arena copy when it returns `Some(Some(_))`, `gpu` when
+    /// `Some(None)`. `None` if the buffer cannot be created.
+    pub fn prepare_draw(&mut self, gpu: &mut Gpu) -> Option<Option<Transient>> {
+        if let Some(t) = self.stream {
+            if gpu.transient_valid(&t) {
+                gpu.stats.streamed_draws += 1;
+                return Some(Some(t));
+            }
+            // Unchanged for as long as the arena kept the copy.
+            self.stream = None;
+            self.uploads = 0;
+            self.sync(gpu)?;
+            return Some(None);
+        }
+        let size = (self.data.len() as u64).max(4).next_multiple_of(4);
+        let resident = self.gpu.as_ref().filter(|g| g.size == size);
+        if resident.is_some() && self.dirty.is_none() {
+            self.uploads = 0;
+            return Some(None);
+        }
+        self.uploads = self.uploads.saturating_add(1);
+        let busy = resident.is_some_and(|g| gpu.buffer_busy(g));
+        let patch = resident.is_some()
+            && !busy
+            && self.data.len() > PATCH_MIN
+            && self.dirty.as_ref().is_some_and(|d| d.len() < self.data.len() / 4);
+        let streamed_usage = !matches!(self.usage, gl::STATIC_DRAW | gl::STATIC_READ | gl::STATIC_COPY);
+        let stream = self.data.len() <= STREAM_MAX && !patch && (streamed_usage || busy || self.uploads > 1);
+        if stream && !streaming_disabled() {
+            let t = gpu.transient(&self.data, 4);
+            gpu.stats.streamed_draws += 1;
+            gpu.stats.stream_copies += 1;
+            gpu.stats.stream_bytes += self.data.len() as u64;
+            self.stream = Some(t);
+            return Some(Some(t));
+        }
+        self.sync(gpu)?;
+        Some(None)
     }
 
     /// Makes the wgpu buffer match the CPU data.
@@ -71,6 +134,13 @@ impl Buffer {
         }
         self.gpu.as_ref()
     }
+}
+
+/// `GL_WGPU_NO_STREAM` set: draws always read buffers from their own wgpu
+/// buffer, for comparisons.
+fn streaming_disabled() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| std::env::var_os("GL_WGPU_NO_STREAM").is_some())
 }
 
 fn is_usage(usage: u32, es3: bool) -> bool {
@@ -95,16 +165,21 @@ impl Context {
         let b = self.buffers.get_mut(key.unwrap()).unwrap();
         let n = b.data.len().min(bytes.len());
         b.data[..n].copy_from_slice(&bytes[..n]);
-        b.max_index_cache.clear();
+        b.index_cache.clear();
+        b.forget_stream();
     }
 
     /// Pulls the buffers a draw reads on the CPU or binds.
     pub(crate) fn pull_draw_buffers(&mut self) {
-        let mut keys: Vec<Option<Key>> = self.vao.attribs.iter().filter(|a| a.enabled).map(|a| a.buffer).collect();
-        keys.push(self.vao.element_buffer);
-        keys.extend(self.bindings.uniform_buffers.iter().map(|u| u.buffer));
-        for k in keys {
-            self.pull_buffer(k);
+        for i in 0..self.vao.attribs.len() {
+            let a = self.vao.attribs[i];
+            if a.enabled {
+                self.pull_buffer(a.buffer);
+            }
+        }
+        self.pull_buffer(self.vao.element_buffer);
+        for i in 0..self.bindings.uniform_buffers.len() {
+            self.pull_buffer(self.bindings.uniform_buffers[i].buffer);
         }
     }
 

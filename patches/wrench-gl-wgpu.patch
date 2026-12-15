@@ -19,7 +19,7 @@ index 18c2bf79b353..b0a7ef74150a 100644
  
  [target.'cfg(target_os = "windows")'.dependencies]
 diff --git a/gfx/wr/wrench/src/args.yaml b/gfx/wr/wrench/src/args.yaml
-index ba7f1b20243e..dfb21d325dbe 100644
+index ba7f1b20243e..296aa2e4fad0 100644
 --- a/gfx/wr/wrench/src/args.yaml
 +++ b/gfx/wr/wrench/src/args.yaml
 @@ -42,6 +42,9 @@ args:
@@ -28,15 +28,129 @@ index ba7f1b20243e..dfb21d325dbe 100644
        help: Enable software rendering
 +  - gl_wgpu:
 +      long: gl-wgpu
-+      help: Render through gl-wgpu, OpenGL ES on wgpu (requires --headless and the gl-wgpu feature)
++      help: Render through gl-wgpu, OpenGL ES on wgpu (needs the gl-wgpu feature; windowed only on Wayland)
    - sw_compositor:
        long: sw-compositor
        help: Composite picture cache tiles with the software compositor (requires --software)
 diff --git a/gfx/wr/wrench/src/main.rs b/gfx/wr/wrench/src/main.rs
-index d38da6430a70..cddc02d0484a 100644
+index d38da6430a70..129dd474bcdb 100644
 --- a/gfx/wr/wrench/src/main.rs
 +++ b/gfx/wr/wrench/src/main.rs
-@@ -376,6 +376,16 @@ fn make_software_context() -> swgl::Context {
+@@ -194,6 +194,14 @@ pub enum WindowWrapper {
+         gl: Rc<dyn gl::Gl>,
+         sw_ctx: Option<swgl::Context>,
+     },
++    /// A window presented to by gl-wgpu. `context` is declared first so that
++    /// it is dropped before `window`.
++    #[cfg(feature = "gl-wgpu")]
++    GlWgpu {
++        context: Rc<gl_wgpu_gleam::GlWgpu>,
++        window: Window,
++        sw_ctx: Option<swgl::Context>,
++    },
+ }
+ 
+ pub struct HeadlessEventIterater;
+@@ -234,6 +242,13 @@ impl WindowWrapper {
+             }
+             WindowWrapper::Angle { context, .. } => context.swap_buffers().unwrap(),
+             WindowWrapper::Headless { .. } => {}
++            #[cfg(feature = "gl-wgpu")]
++            WindowWrapper::GlWgpu { context, .. } => {
++                let outcome = context.present();
++                if outcome == gl_wgpu_gleam::core::PresentOutcome::Failed {
++                    eprintln!("gl-wgpu: present failed: {:?}", context.context().internal_errors().1);
++                }
++            }
+         }
+     }
+ 
+@@ -246,6 +261,8 @@ impl WindowWrapper {
+             WindowWrapper::Windowed { window, .. } => inner_size(window),
+             WindowWrapper::Angle { window, .. } => inner_size(window),
+             WindowWrapper::Headless { context, .. } => DeviceIntSize::new(context.width, context.height),
++            #[cfg(feature = "gl-wgpu")]
++            WindowWrapper::GlWgpu { window, .. } => inner_size(window),
+         }
+     }
+ 
+@@ -254,6 +271,8 @@ impl WindowWrapper {
+             WindowWrapper::Windowed { window, .. } => window.scale_factor() as f32,
+             WindowWrapper::Angle { window, .. } => window.scale_factor() as f32,
+             WindowWrapper::Headless { .. } => 1.0,
++            #[cfg(feature = "gl-wgpu")]
++            WindowWrapper::GlWgpu { window, .. } => window.scale_factor() as f32,
+         }
+     }
+ 
+@@ -266,6 +285,10 @@ impl WindowWrapper {
+                 let _ = window.request_inner_size(LogicalSize::new(size.width as f64, size.height as f64));
+             },
+             WindowWrapper::Headless { .. } => unimplemented!(),
++            #[cfg(feature = "gl-wgpu")]
++            WindowWrapper::GlWgpu { window, .. } => {
++                let _ = window.request_inner_size(LogicalSize::new(size.width as f64, size.height as f64));
++            },
+         }
+     }
+ 
+@@ -274,6 +297,8 @@ impl WindowWrapper {
+             WindowWrapper::Windowed { window, .. } => window.set_title(title),
+             WindowWrapper::Angle { window, .. } => window.set_title(title),
+             WindowWrapper::Headless { .. } => (),
++            #[cfg(feature = "gl-wgpu")]
++            WindowWrapper::GlWgpu { window, .. } => window.set_title(title),
+         }
+     }
+ 
+@@ -282,6 +307,8 @@ impl WindowWrapper {
+             WindowWrapper::Windowed { sw_ctx, .. } |
+             WindowWrapper::Angle { sw_ctx, .. } |
+             WindowWrapper::Headless { sw_ctx, .. } => sw_ctx.as_ref(),
++            #[cfg(feature = "gl-wgpu")]
++            WindowWrapper::GlWgpu { sw_ctx, .. } => sw_ctx.as_ref(),
+         }
+     }
+ 
+@@ -290,6 +317,8 @@ impl WindowWrapper {
+             WindowWrapper::Windowed { gl, .. } |
+             WindowWrapper::Angle { gl, .. } |
+             WindowWrapper::Headless { gl, .. } => &**gl,
++            #[cfg(feature = "gl-wgpu")]
++            WindowWrapper::GlWgpu { context, .. } => &**context,
+         }
+     }
+ 
+@@ -324,6 +353,8 @@ impl WindowWrapper {
+                     _ => panic!(),
+                 }
+             }
++            #[cfg(feature = "gl-wgpu")]
++            WindowWrapper::GlWgpu { context, .. } => context.clone(),
+         }
+     }
+ 
+@@ -340,6 +371,10 @@ impl WindowWrapper {
+ 
+     fn update(&self, wrench: &mut Wrench) {
+         let dim = self.get_inner_size();
++        #[cfg(feature = "gl-wgpu")]
++        if let WindowWrapper::GlWgpu { context, .. } = self {
++            context.resize(dim.width, dim.height).expect("failed to resize the gl-wgpu surface");
++        }
+         self.update_software(dim);
+         wrench.update(dim);
+     }
+@@ -349,6 +384,8 @@ impl WindowWrapper {
+         match self {
+             WindowWrapper::Windowed { .. } |
+             WindowWrapper::Headless { .. } => unreachable!(),
++            #[cfg(feature = "gl-wgpu")]
++            WindowWrapper::GlWgpu { .. } => unreachable!(),
+             WindowWrapper::Angle { context, .. } => context.get_d3d11_device(),
+         }
+     }
+@@ -376,6 +413,50 @@ fn make_software_context() -> swgl::Context {
      panic!("software feature not enabled")
  }
  
@@ -50,10 +164,87 @@ index d38da6430a70..cddc02d0484a 100644
 +    panic!("gl-wgpu feature not enabled")
 +}
 +
++/// A window without a GL context, presented to by gl-wgpu through a wgpu
++/// surface. Wayland only.
++#[cfg(all(feature = "gl-wgpu", not(target_os = "android")))]
++fn make_gl_wgpu_window(event_loop: &ActiveEventLoop, size: DeviceIntSize) -> WindowWrapper {
++    use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
++    let window_attrs = Window::default_attributes()
++        .with_title("WRench")
++        .with_inner_size(LogicalSize::new(size.width as f64, size.height as f64));
++    let window = event_loop.create_window(window_attrs).expect("failed to create window");
++    let display_handle = window.display_handle().expect("failed to get display handle").as_raw();
++    let window_handle = window.window_handle().expect("failed to get window handle").as_raw();
++    if !matches!((display_handle, window_handle), (RawDisplayHandle::Wayland(_), RawWindowHandle::Wayland(_))) {
++        panic!(
++            "--gl-wgpu without --headless needs a Wayland window, but winit created {:?}; \
++             X11 is not supported (run in a Wayland session, or use --headless)",
++            window_handle,
++        );
++    }
++    let physical_size = window.inner_size();
++    // SAFETY: the window outlives the context: WindowWrapper::GlWgpu drops
++    // `context` before `window`, and Wrench's clones of it are dropped when
++    // the renderer is deinitialized, before the window wrapper.
++    let context = unsafe {
++        gl_wgpu_gleam::GlWgpu::new_with_window(
++            display_handle,
++            window_handle,
++            physical_size.width as i32,
++            physical_size.height as i32,
++        )
++    }
++    .expect("failed to create gl-wgpu context");
++    WindowWrapper::GlWgpu { context, window, sw_ctx: None }
++}
++
  /// Create a windowed GL context using glutin 0.32 + glutin-winit.
  /// For GlThenGles, use make_window_with_fallback instead.
  fn make_window(
-@@ -1400,6 +1410,7 @@ fn run(event_loop: EventLoop<()>, args: clap::ArgMatches) -> i32 {
+@@ -684,6 +765,8 @@ struct WrenchApp {
+     using_compositor: bool,
+     gl_request: GlApiRequest,
+     headless: bool,
++    #[cfg(feature = "gl-wgpu")]
++    gl_wgpu: bool,
+     res_path: Option<PathBuf>,
+     use_optimized_shaders: bool,
+     rebuild: bool,
+@@ -807,6 +890,13 @@ impl ApplicationHandler for WrenchApp {
+                 WindowWrapper::Angle { window: win, context: ctx, gl, sw_ctx }
+             }
+         } else {
++            #[cfg(all(feature = "gl-wgpu", not(target_os = "android")))]
++            if self.gl_wgpu {
++                make_gl_wgpu_window(event_loop, self.size)
++            } else {
++                make_window_with_fallback(event_loop, self.size, self.vsync, self.gl_request, self.software)
++            }
++            #[cfg(not(all(feature = "gl-wgpu", not(target_os = "android"))))]
+             make_window_with_fallback(event_loop, self.size, self.vsync, self.gl_request, self.software)
+         };
+ 
+@@ -1015,6 +1105,10 @@ impl ApplicationHandler for WrenchApp {
+         match event {
+             WindowEvent::CloseRequested => event_loop.exit(),
+             WindowEvent::Focused(..) => show.do_render = true,
++            #[cfg(feature = "gl-wgpu")]
++            WindowEvent::Resized(..) if matches!(self.window, Some(WindowWrapper::GlWgpu { .. })) => {
++                show.do_render = true
++            }
+             WindowEvent::CursorMoved { position, .. } => {
+                 if let Some(ref window) = self.window {
+                     let pos: LogicalPosition<f32> =
+@@ -1340,6 +1434,8 @@ fn build_app(args: clap::ArgMatches, proxy: Option<EventLoopProxy<()>>) -> Wrenc
+ 
+     WrenchApp {
+         size, vsync, angle, software, sw_compositor, using_compositor, gl_request, headless,
++        #[cfg(feature = "gl-wgpu")]
++        gl_wgpu: args.is_present("gl_wgpu"),
+         res_path, use_optimized_shaders, rebuild, no_subpixel_aa, verbose,
+         no_scissor, no_batch_global, color_target_init, precache, dump_shader_source, profiler_ui,
+         subcommand, compositor_clips, reftest_specific, reftest_fuzz,
+@@ -1400,6 +1496,7 @@ fn run(event_loop: EventLoop<()>, args: clap::ArgMatches) -> i32 {
  
  #[cfg(not(target_os = "android"))]
  fn run_headless(args: clap::ArgMatches) -> i32 {
@@ -61,7 +252,7 @@ index d38da6430a70..cddc02d0484a 100644
      let mut app = build_app(args, None);
  
      assert!(app.headless, "run_headless called without --headless");
-@@ -1412,6 +1423,8 @@ fn run_headless(args: clap::ArgMatches) -> i32 {
+@@ -1412,6 +1509,8 @@ fn run_headless(args: clap::ArgMatches) -> i32 {
          { Rc::new(*sw_ctx) }
          #[cfg(not(feature = "software"))]
          { unreachable!() }
@@ -70,12 +261,17 @@ index d38da6430a70..cddc02d0484a 100644
      } else {
          match gl::GlType::default() {
              gl::GlType::Gl => unsafe {
-@@ -1572,6 +1585,9 @@ pub fn main() {
+@@ -1572,6 +1671,14 @@ pub fn main() {
      }
  
      let args = parse_args();
++    #[cfg(not(feature = "gl-wgpu"))]
 +    if args.is_present("gl_wgpu") && !args.is_present("headless") {
 +        panic!("--gl-wgpu requires --headless");
++    }
++    #[cfg(feature = "gl-wgpu")]
++    if args.is_present("gl_wgpu") && (args.is_present("software") || args.is_present("angle")) {
++        panic!("--gl-wgpu cannot be combined with --software or --angle");
 +    }
      let exit_code = if args.is_present("headless") {
          run_headless(args)

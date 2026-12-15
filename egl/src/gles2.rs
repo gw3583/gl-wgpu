@@ -204,6 +204,38 @@ entry_points! {
         s.gl.push_group_marker_ext(&marker_text(length, marker))
     }
     fn glPopGroupMarkerEXT() |s| { s.gl.pop_group_marker_ext() }
+    fn glGenQueriesEXT(n: GLsizei, ids: *mut GLuint) |s| { s.gl.gen_queries_ext(n, slice_mut(ids, count(n))) }
+    fn glDeleteQueriesEXT(n: GLsizei, ids: *const GLuint) |s| { s.gl.delete_queries_ext(n, slice(ids, count(n))) }
+    fn glIsQueryEXT(id: GLuint) -> GLboolean |s| { s.gl.is_query_ext(id).into() }
+    fn glBeginQueryEXT(target: GLenum, id: GLuint) |s| { s.gl.begin_query_ext(target, id) }
+    fn glEndQueryEXT(target: GLenum) |s| { s.gl.end_query_ext(target) }
+    fn glQueryCounterEXT(id: GLuint, target: GLenum) |s| { s.gl.query_counter_ext(id, target) }
+    fn glGetQueryivEXT(target: GLenum, pname: GLenum, params: *mut GLint) |s| {
+        if let Some(v) = s.gl.get_queryiv_ext(target, pname) {
+            put(params, v)
+        }
+    }
+    fn glGetQueryObjectivEXT(id: GLuint, pname: GLenum, params: *mut GLint) |s| {
+        if let Some(v) = s.gl.get_query_objectiv_ext(id, pname) {
+            put(params, v)
+        }
+    }
+    fn glGetQueryObjectuivEXT(id: GLuint, pname: GLenum, params: *mut GLuint) |s| {
+        if let Some(v) = s.gl.get_query_objectuiv_ext(id, pname) {
+            put(params, v)
+        }
+    }
+    fn glGetQueryObjecti64vEXT(id: GLuint, pname: GLenum, params: *mut i64) |s| {
+        if let Some(v) = s.gl.get_query_objecti64v_ext(id, pname) {
+            put(params, v)
+        }
+    }
+    fn glGetQueryObjectui64vEXT(id: GLuint, pname: GLenum, params: *mut u64) |s| {
+        if let Some(v) = s.gl.get_query_objectui64v_ext(id, pname) {
+            put(params, v)
+        }
+    }
+    fn glGetInteger64vEXT(pname: GLenum, data: *mut i64) |s| { put_all(data, &s.gl.get_integer64v_ext(pname)) }
     fn glFlush() |s| { s.gl.flush() }
     fn glFramebufferRenderbuffer(target: GLenum, attachment: GLenum, renderbuffertarget: GLenum,
         renderbuffer: GLuint) |s| {

@@ -151,6 +151,13 @@ impl Context {
 
     fn query(&mut self, pname: u32) -> Option<Q> {
         use Q::*;
+        if self.caps.timer_query {
+            match pname {
+                gl::TIMESTAMP_EXT => return Some(I(vec![self.gpu.current_timestamp_ns().min(i64::MAX as u64) as i64])),
+                gl::GPU_DISJOINT_EXT => return Some(I(vec![self.gpu.take_timer_disjoint() as i64])),
+                _ => {}
+            }
+        }
         if self.es3 {
             if let Some(q) = self.query_es3(pname) {
                 return Some(q);

@@ -5,12 +5,14 @@ A research prototype of OpenGL ES 2.0 and 3.0 implemented in Rust on top of
 compiler that lowers to naga IR. It is "ANGLE in spirit": GL calls and GLSL
 shaders go in, WebGPU-shaped rendering comes out.
 
-It is a prototype. It runs on Linux with Vulkan only, has had no performance
-work, and is not wired into Firefox.
+It is a prototype. It runs on Linux with Vulkan only and has had a first
+performance pass. An experimental patch lets Firefox's WebRender run on it on
+Wayland ([Firefox](#firefox)).
 
 ## Status
 
-All numbers are from 2026-12-14 on Mesa (RADV on an AMD GPU, and lavapipe).
+All numbers are from 2026-12-14 on Mesa (RADV on an AMD GPU, and lavapipe);
+the dEQP results were the same on 2026-12-15, after the performance work.
 
 | Suite | Result |
 |---|---|
@@ -28,8 +30,8 @@ All numbers are from 2026-12-14 on Mesa (RADV on an AMD GPU, and lavapipe).
 | `egl/` | `gl-wgpu-egl`: a `cdylib` exporting the GLES 2.0/3.0 C ABI and a minimal EGL 1.4, loadable as `libEGL.so` and `libGLESv2.so`. |
 | `gleam/` | `gl-wgpu-gleam`: a `gleam::Gl` implementation, used to run WebRender. |
 | `shader-cases/` | Parser and runner for dEQP shader-library `.test` files, testing the compiler without the GL layer. |
-| `scripts/` | `deqp.py` and `wrench_reftest.py` test runners. |
-| `patches/` | The change to WebRender's wrench that adds a `--gl-wgpu` flag. |
+| `scripts/` | `deqp.py` and `wrench_reftest.py` test runners, and `firefox_bench.py`, a page benchmark against native GL. |
+| `patches/` | `wrench-gl-wgpu.patch` adds a `--gl-wgpu` flag to WebRender's wrench. `firefox-gl-wgpu.patch` is the experimental Firefox integration. |
 | [docs/design.md](docs/design.md) | Goals, architecture, the contract between `glsl` and `core`, and design decisions. |
 | [docs/limitations.md](docs/limitations.md) | Every wgpu/naga limitation hit and its workaround, and detailed test status. |
 | [docs/testing.md](docs/testing.md) | Details of the test tooling. |
@@ -49,7 +51,8 @@ vendors (`bce463b5`).
   places where the two specifications require different results.
 - **Extensions**: `OES_packed_depth_stencil`, `OES_rgb8_rgba8`,
   `OES_depth_texture`, `EXT_texture_format_BGRA8888`, `EXT_debug_marker`,
-  `EXT_color_buffer_float` and `EXT_blend_func_extended`. The last two
+  `EXT_color_buffer_float`, `EXT_blend_func_extended` and
+  `EXT_disjoint_timer_query`. The last three
   depend on optional wgpu features.
 - **EGL**: pbuffer surfaces and surfaceless contexts, enough for dEQP.
 
@@ -61,8 +64,9 @@ lists each one.
 
 ## What does not work
 
-- **Platforms**: Linux and Vulkan only. No window surfaces (offscreen
-  only) and no EGL share groups.
+- **Platforms**: Linux and Vulkan only. Window surfaces only through the
+  Rust API (`Context::new_with_window`, tested on Wayland); EGL has no
+  window surfaces and no share groups.
 - **Wide lines**: lines are always 1 pixel.
 - **Wide points** in indexed or instanced draws are 1 pixel.
 - **Shadow samplers with explicit LOD, bias or gradients** sample level 0
@@ -80,9 +84,11 @@ lists each one.
 - **Driver issue**: on RADV, depth textures with several mip levels sample
   as zero after an upload (about 12 dEQP-GLES3 failures; correct on
   lavapipe).
-- **Performance**: untuned. Bind groups are rebuilt for every draw, every
-  buffer keeps a CPU copy, and colour blits and some copies go through the
-  CPU.
+- **Performance**: a first pass only. Bind groups and pipelines are cached,
+  per-draw data is streamed through an arena and a frame is one submission,
+  but every buffer keeps a CPU copy, and colour blits and some copies go
+  through the CPU. On four test pages WebRender's render thread costs about
+  2 to 3 times what it does on native GL.
 - **WebGL**: the compiler has a WebGL mode, but nothing connects this to
   Gecko's WebGL implementation yet.
 
@@ -104,12 +110,21 @@ The tests use the GPU. Environment variables:
 | `GL_WGPU_LOG_ERRORS=1` | Print wgpu validation errors and internal errors. |
 | `GL_WGPU_GLEAM_LOG=1` | Print GL and wgpu errors seen by the gleam adapter. |
 | `GL_WGPU_VK_DEBUG=1` | Keep wgpu's Vulkan debug flags on. |
+| `GL_WGPU_PRESENT_MODE` | `fifo`, `mailbox` or `immediate` for window surfaces, overriding the swap interval (`set_swap_interval`; the default of 1 is `fifo`, 0 tries `mailbox` then `immediate`); falls back to `fifo` with a log line when unsupported. |
+| `GL_WGPU_SURFACE_FORMAT` | Force the window surface format: `rgba8unorm`, `bgra8unorm`, `rgba8unorm-srgb` or `bgra8unorm-srgb`. |
+| `GL_WGPU_PRESENT_CAPTURE=<file.ppm>` | Read back every presented surface texture and write the last one as a PPM, top row first. |
+| `GL_WGPU_NO_BIND_GROUP_CACHE=1` | Create a bind group for every draw instead of reusing cached ones (for A/B measurements). |
+| `GL_WGPU_NO_STREAM=1` | Draw every buffer from its own wgpu buffer instead of an arena copy (for A/B measurements). |
 
 ## Using it
 
 From Rust, create a `gl_wgpu_core::Context` and call its methods
 ([core/API.md](core/API.md)), or use `gl_wgpu_gleam::GlWgpu::new(width,
-height)` where a `gleam::Gl` is wanted.
+height)` where a `gleam::Gl` is wanted. To show the default framebuffer in a
+window, create the context with `Context::new_with_window` (or
+`GlWgpu::new_with_window`) from raw-window-handle 0.6 handles and call
+`present()` instead of a buffer swap; wrench does this for `--gl-wgpu`
+without `--headless` on Wayland.
 
 From C or an existing GL program, build `gl-wgpu-egl` and load
 `target/release/libgl_wgpu_egl.so` as both `libEGL.so` and `libGLESv2.so`.
@@ -149,6 +164,29 @@ python3 scripts/wrench_reftest.py run --firefox ~/firefox --label my-run --adapt
 ```
 
 Results go to `runs/wrench/my-run/`.
+
+## Firefox
+
+`patches/firefox-gl-wgpu.patch` is an experimental integration, made against
+Firefox revision `4a6d5e67e2d8` (2026-12-13). It adds an `--enable-gl-wgpu`
+build option, a WebRender compositor that presents through a wgpu surface
+(Wayland only), the pref `gfx.webrender.gl-wgpu.enabled`, and two logging
+facilities the benchmark reads (`WR_PROFILER_LOG`, `MOZ_WR_SWAP_LOG`). To try
+it:
+
+1. Copy this repository to `gfx/gl-wgpu` in a Firefox checkout and apply both
+   patches with `git apply`.
+2. Run `./mach vendor rust` to vendor the `wgpu` crate and its two missing
+   dependencies; the patch carries the cargo-vet configuration for them.
+3. Add `ac_add_options --enable-gl-wgpu` to the mozconfig and build.
+4. Run with `gfx.webrender.gl-wgpu.enabled=true` and
+   `widget.dmabuf.enabled=false`.
+
+Hardware-decoded video, accelerated canvas and WebGL do not composite without
+the second pref, X11 is not supported, and the native compositor is turned
+off. `scripts/firefox_bench.py run --firefox <path to firefox binary>` loads
+four pages on native GL and on gl-wgpu and reports CPU and GPU time per
+frame; it expects Wayland and writes to `runs/firefox/`.
 
 ## Licence
 

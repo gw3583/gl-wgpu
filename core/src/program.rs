@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use crate::hash::FxHashMap;
 
 use gl_wgpu_glsl::{
     BuiltinLimits, CompileOptions, CompiledShader, ExtensionSet, GlType, LinkLimits, LinkOptions, LinkedProgram, TransformFeedbackMode, TransformFeedbackSpec,
@@ -44,14 +44,14 @@ pub(crate) enum ShaderOrProgram {
 
 /// Shaders and programs share one name space.
 pub(crate) struct ShaderPrograms {
-    objects: HashMap<u32, ShaderOrProgram>,
+    objects: FxHashMap<u32, ShaderOrProgram>,
     next: u32,
 }
 
 impl Default for ShaderPrograms {
     fn default() -> Self {
         ShaderPrograms {
-            objects: HashMap::new(),
+            objects: Default::default(),
             next: 1,
         }
     }
@@ -82,7 +82,7 @@ pub(crate) struct Executable {
     pub tf_mode: u32,
     /// Uniform buffer binding point per entry of `linked.uniform_blocks`.
     pub block_bindings: Vec<u32>,
-    locations: HashMap<u32, (usize, u32)>,
+    locations: FxHashMap<u32, (usize, u32)>,
     refs: u32,
 }
 
@@ -129,7 +129,7 @@ impl Executable {
 
     fn new(linked: LinkedProgram, gpu: GpuProgram) -> Self {
         let size = linked.default_block.map_or(0, |b| b.size as usize);
-        let mut locations = HashMap::new();
+        let mut locations = FxHashMap::default();
         let mut sampler_units = Vec::new();
         for (i, u) in linked.uniforms.iter().enumerate() {
             for e in 0..u.array_size.max(1) {
@@ -642,14 +642,10 @@ impl Context {
     /// same texture unit.
     pub(crate) fn sampler_conflict(&self, exec: u64) -> Option<u32> {
         let e = self.executables.get(&exec)?;
-        let mut seen: HashMap<u32, GlType> = HashMap::new();
-        for (u, units) in e.linked.uniforms.iter().zip(&e.sampler_units) {
-            for &unit in units {
-                if let Some(t) = seen.insert(unit, u.ty) {
-                    if t != u.ty {
-                        return Some(unit);
-                    }
-                }
+        let samplers = || e.linked.uniforms.iter().zip(&e.sampler_units).flat_map(|(u, units)| units.iter().map(move |&unit| (unit, u.ty)));
+        for (i, (unit, ty)) in samplers().enumerate() {
+            if samplers().take(i).any(|(earlier, t)| earlier == unit && t != ty) {
+                return Some(unit);
             }
         }
         None

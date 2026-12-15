@@ -40,6 +40,10 @@ impl Harness {
 
     pub fn with_version(config: FramebufferConfig, version: ApiVersion) -> Harness {
         let ctx = Context::new_with_version(&options(), Some(&config), version).expect("no Vulkan adapter");
+        Self::from_context(ctx)
+    }
+
+    pub fn from_context(ctx: Context) -> Harness {
         let scope = ctx.wgpu_device().push_error_scope(wgpu::ErrorFilter::Validation);
         Harness {
             ctx,

@@ -267,6 +267,11 @@ pub(crate) fn f16_to_f32(h: u16) -> f32 {
     let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
     let exp = ((h >> 10) & 0x1f) as i32;
     let mant = (h & 0x3ff) as f32;
+    if exp == 31 && mant != 0.0 {
+        // Multiplying a NaN by the sign keeps or drops the sign depending
+        // on optimisation; keep it.
+        return f32::from_bits(((h as u32 & 0x8000) << 16) | 0x7fc0_0000);
+    }
     sign * match exp {
         0 => mant * 2f32.powi(-24),
         31 if mant == 0.0 => f32::INFINITY,
@@ -993,9 +998,276 @@ pub(crate) fn store_components(v: [f64; 4], dst: Components) -> [f64; 4] {
     }
 }
 
+/// Where one storage channel of a byte-level conversion comes from: a client
+/// channel, or the encoding of 0 or 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    Src(u8),
+    Zero,
+    One,
+}
+
+/// Per-element adjustment that makes a byte copy of a client channel equal
+/// to `decode_client` followed by `StorageFormat::encode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fix {
+    None,
+    /// -128 decodes to -1.0, which encodes as -127.
+    Snorm8,
+    /// NaNs become `f32_to_f16`'s NaN.
+    F16,
+    /// Signalling NaNs come out quiet from the round trip through f64.
+    F32,
+}
+
+/// A conversion of one row of client pixels to storage texels, valid when
+/// it gives the same bytes as the per-pixel path in `unpack_generic`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RowOp {
+    Copy(Fix),
+    /// BGRA to RGBA, 8 bits per channel.
+    Bgra8,
+    /// RGB to RGBA with a constant alpha, 8 bits per channel.
+    Rgb8(u8),
+    /// Client channels of `elem` bytes, `cn` per pixel, to `sn` storage
+    /// channels of the same size.
+    Map {
+        elem: usize,
+        cn: usize,
+        sn: usize,
+        slots: [Slot; 4],
+        zero: [u8; 4],
+        one: [u8; 4],
+        fix: Fix,
+    },
+    /// `DEPTH_COMPONENT`/`UNSIGNED_INT` to `Depth24`.
+    DepthU32,
+    /// `UNSIGNED_INT_24_8` to `Depth24Stencil8`.
+    Depth24S8,
+    /// `FLOAT_32_UNSIGNED_INT_24_8_REV` to `Depth32FloatStencil8`.
+    Depth32FS8,
+}
+
+fn channel_bytes(c: Channel, x: f64) -> [u8; 4] {
+    let mut v = Vec::with_capacity(4);
+    encode_channel(c, x, &mut v);
+    let mut out = [0; 4];
+    out[..v.len()].copy_from_slice(&v);
+    out
+}
+
+fn row_op(format: u32, ty: u32, dst: &ImageFormat) -> Option<RowOp> {
+    let le = cfg!(target_endian = "little");
+    if !dst.storage.is_color() {
+        return match (format, ty, dst.storage) {
+            (gl::DEPTH_COMPONENT, gl::UNSIGNED_SHORT, StorageFormat::Depth16) if le => Some(RowOp::Copy(Fix::None)),
+            (gl::DEPTH_COMPONENT, gl::UNSIGNED_INT, StorageFormat::Depth24) => Some(RowOp::DepthU32),
+            (gl::DEPTH_COMPONENT, gl::FLOAT, StorageFormat::Depth32Float) if le => Some(RowOp::Copy(Fix::F32)),
+            (gl::DEPTH_STENCIL, gl::UNSIGNED_INT_24_8, StorageFormat::Depth24Stencil8) => Some(RowOp::Depth24S8),
+            (gl::DEPTH_STENCIL, gl::FLOAT_32_UNSIGNED_INT_24_8_REV, StorageFormat::Depth32FloatStencil8) => {
+                Some(RowOp::Depth32FS8)
+            }
+            _ => None,
+        };
+    }
+    let (sn, c) = dst.storage.channels()?;
+    let integer = matches!(format, gl::RED_INTEGER | gl::RG_INTEGER | gl::RGB_INTEGER | gl::RGBA_INTEGER);
+    let fix = match (ty, c, integer) {
+        (gl::UNSIGNED_BYTE, Channel::Unorm8, false) | (gl::UNSIGNED_BYTE, Channel::U8, true) => Fix::None,
+        (gl::BYTE, Channel::Snorm8, false) => Fix::Snorm8,
+        (gl::BYTE, Channel::I8, true) => Fix::None,
+        (gl::UNSIGNED_SHORT, Channel::U16, true)
+        | (gl::SHORT, Channel::I16, true)
+        | (gl::UNSIGNED_INT, Channel::U32, true)
+        | (gl::INT, Channel::I32, true) => Fix::None,
+        (gl::HALF_FLOAT, Channel::F16, false) => Fix::F16,
+        (gl::FLOAT, Channel::F32, false) => Fix::F32,
+        _ => return None,
+    };
+    let elem = channel_size(c);
+    if elem > 1 && !le {
+        return None;
+    }
+    use Slot::*;
+    let (cn, decoded) = match format {
+        gl::RGBA | gl::RGBA_INTEGER => (4, [Src(0), Src(1), Src(2), Src(3)]),
+        gl::BGRA_EXT => (4, [Src(2), Src(1), Src(0), Src(3)]),
+        gl::RGB | gl::RGB_INTEGER => (3, [Src(0), Src(1), Src(2), One]),
+        gl::RG | gl::RG_INTEGER => (2, [Src(0), Src(1), Zero, One]),
+        gl::RED | gl::RED_INTEGER => (1, [Src(0), Zero, Zero, One]),
+        gl::LUMINANCE_ALPHA => (2, [Src(0), Src(0), Src(0), Src(1)]),
+        gl::LUMINANCE => (1, [Src(0), Src(0), Src(0), One]),
+        gl::ALPHA => (1, [Zero, Zero, Zero, Src(0)]),
+        _ => return None,
+    };
+    if pixel_size(format, ty) != Some(cn * elem) {
+        return None;
+    }
+    // `store_components` on the slots.
+    let [r, g, b, a] = decoded;
+    let comps = dst.components;
+    let a = if comps.alpha { a } else { One };
+    let slots = if comps.luminance {
+        [r, r, r, a]
+    } else {
+        match comps.color {
+            0 => [Zero, Zero, Zero, a],
+            1 => [r, Zero, Zero, a],
+            2 => [r, g, Zero, a],
+            _ => [r, g, b, a],
+        }
+    };
+    let identity = cn == sn && (0..sn).all(|i| slots[i] == Src(i as u8));
+    Some(if identity {
+        RowOp::Copy(fix)
+    } else if elem == 1 && sn == 4 && cn == 4 && slots == [Src(2), Src(1), Src(0), Src(3)] && fix == Fix::None {
+        RowOp::Bgra8
+    } else if elem == 1 && sn == 4 && cn == 3 && slots == [Src(0), Src(1), Src(2), One] && fix == Fix::None {
+        RowOp::Rgb8(channel_bytes(c, 1.0)[0])
+    } else {
+        RowOp::Map {
+            elem,
+            cn,
+            sn,
+            slots,
+            zero: channel_bytes(c, 0.0),
+            one: channel_bytes(c, 1.0),
+            fix,
+        }
+    })
+}
+
+fn apply_fix(fix: Fix, row: &mut [u8]) {
+    match fix {
+        Fix::None => {}
+        Fix::Snorm8 => {
+            for b in row {
+                if *b == 0x80 {
+                    *b = 0x81;
+                }
+            }
+        }
+        Fix::F16 => {
+            for e in row.chunks_exact_mut(2) {
+                let h = u16::from_le_bytes([e[0], e[1]]);
+                if h & 0x7c00 == 0x7c00 && h & 0x3ff != 0 {
+                    e.copy_from_slice(&((h & 0x8000) | 0x7e00).to_le_bytes());
+                }
+            }
+        }
+        Fix::F32 => {
+            for e in row.chunks_exact_mut(4) {
+                let f = u32::from_le_bytes([e[0], e[1], e[2], e[3]]);
+                if f & 0x7f80_0000 == 0x7f80_0000 && f & 0x007f_ffff != 0 {
+                    e.copy_from_slice(&(f | 0x0040_0000).to_le_bytes());
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn map_row<const E: usize>(src: &[u8], dst: &mut [u8], cn: usize, sn: usize, slots: &[Slot; 4], zero: &[u8; 4], one: &[u8; 4], fix: Fix) {
+    for (s, d) in src.chunks_exact(cn * E).zip(dst.chunks_exact_mut(sn * E)) {
+        for (slot, o) in slots[..sn].iter().zip(d.chunks_exact_mut(E)) {
+            match *slot {
+                Slot::Src(i) => o.copy_from_slice(&s[i as usize * E..(i as usize + 1) * E]),
+                Slot::Zero => o.copy_from_slice(&zero[..E]),
+                Slot::One => o.copy_from_slice(&one[..E]),
+            }
+        }
+    }
+    if fix != Fix::None {
+        // Constants are already encoded and never match a fixed pattern.
+        apply_fix(fix, dst);
+    }
+}
+
+impl RowOp {
+    fn run(&self, src: &[u8], dst: &mut [u8]) {
+        match *self {
+            RowOp::Copy(fix) => {
+                dst.copy_from_slice(src);
+                apply_fix(fix, dst);
+            }
+            RowOp::Bgra8 => {
+                for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                    let v = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                    let v = (v & 0xff00_ff00) | (v >> 16 & 0xff) | (v & 0xff) << 16;
+                    d.copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            RowOp::Rgb8(alpha) => {
+                let blocks = src.len() / 12;
+                for (s, d) in src.chunks_exact(12).zip(dst.chunks_exact_mut(16)) {
+                    let s: &[u8; 12] = s.try_into().unwrap();
+                    d.copy_from_slice(&[
+                        s[0], s[1], s[2], alpha, s[3], s[4], s[5], alpha, s[6], s[7], s[8], alpha, s[9], s[10], s[11],
+                        alpha,
+                    ]);
+                }
+                for (s, d) in src[blocks * 12..].chunks_exact(3).zip(dst[blocks * 16..].chunks_exact_mut(4)) {
+                    d.copy_from_slice(&[s[0], s[1], s[2], alpha]);
+                }
+            }
+            RowOp::Map { elem, cn, sn, ref slots, ref zero, ref one, fix } => match elem {
+                1 => map_row::<1>(src, dst, cn, sn, slots, zero, one, fix),
+                2 => map_row::<2>(src, dst, cn, sn, slots, zero, one, fix),
+                _ => map_row::<4>(src, dst, cn, sn, slots, zero, one, fix),
+            },
+            RowOp::DepthU32 => {
+                for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                    let v = u32::from_ne_bytes([s[0], s[1], s[2], s[3]]);
+                    d.copy_from_slice(&((v as f64 / 4294967295.0) as f32).to_le_bytes());
+                }
+            }
+            RowOp::Depth24S8 => {
+                for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(8)) {
+                    let v = u32::from_ne_bytes([s[0], s[1], s[2], s[3]]);
+                    d[..4].copy_from_slice(&((unorm(v >> 8, 24)) as f32).to_le_bytes());
+                    d[4..].copy_from_slice(&(v & 0xff).to_le_bytes());
+                }
+            }
+            RowOp::Depth32FS8 => {
+                for (s, d) in src.chunks_exact(8).zip(dst.chunks_exact_mut(8)) {
+                    d[..4].copy_from_slice(&s[..4]);
+                    if !cfg!(target_endian = "little") {
+                        d[..4].reverse();
+                    }
+                    apply_fix(Fix::F32, &mut d[..4]);
+                    let st = u32::from_ne_bytes([s[4], s[5], s[6], s[7]]) & 0xff;
+                    d[4..].copy_from_slice(&st.to_le_bytes());
+                }
+            }
+        }
+    }
+}
+
+/// Whether the client rows of `layout` already hold `dst`'s texels, so the
+/// client data can be written to the texture as it is, with its own row and
+/// image pitch (`layout.row_pitch`, `unpack_rows_per_image`).
+pub(crate) fn unpack_is_copy(layout: &ClientLayout, size: (usize, usize, usize), format: u32, ty: u32, dst: &ImageFormat) -> bool {
+    let (w, h, d) = size;
+    dst.storage.is_color()
+        && row_op(format, ty, dst) == Some(RowOp::Copy(Fix::None))
+        && layout.row_pitch >= w * layout.bpp
+        && u32::try_from(layout.row_pitch).is_ok()
+        && (d <= 1 || layout.image_pitch >= h * layout.row_pitch)
+        && u32::try_from(unpack_rows_per_image(layout, h, d)).is_ok()
+}
+
+pub(crate) fn unpack_rows_per_image(layout: &ClientLayout, height: usize, depth: usize) -> usize {
+    if depth > 1 && layout.row_pitch > 0 {
+        layout.image_pitch / layout.row_pitch
+    } else {
+        height
+    }
+}
+
 /// Converts client pixels to tightly packed texels of `dst`. `layout` locates
 /// the pixels of a `width` x `height` x `depth` box in `src`; missing source
 /// bytes read as zero.
+#[cfg(test)]
 pub(crate) fn unpack(
     src: &[u8],
     layout: &ClientLayout,
@@ -1004,31 +1276,71 @@ pub(crate) fn unpack(
     ty: u32,
     dst: &ImageFormat,
 ) -> Vec<u8> {
+    let mut out = Vec::new();
+    unpack_into(src, layout, size, format, ty, dst, &mut out);
+    out
+}
+
+/// `unpack` into `out`, whose previous contents are discarded.
+pub(crate) fn unpack_into(
+    src: &[u8],
+    layout: &ClientLayout,
+    size: (usize, usize, usize),
+    format: u32,
+    ty: u32,
+    dst: &ImageFormat,
+    out: &mut Vec<u8>,
+) {
     let (w, h, d) = size;
-    let fast = dst.storage == StorageFormat::Rgba8 && format == gl::RGBA && ty == gl::UNSIGNED_BYTE;
-    let texel = dst.storage.texel_size();
-    let mut out = Vec::with_capacity(w * h * d * texel);
+    let row_out = w * dst.storage.texel_size();
+    let n = row_out * h * d;
+    match row_op(format, ty, dst) {
+        Some(op) if src.len() >= layout.end => {
+            // Every byte is overwritten below, so old contents need no clearing.
+            out.truncate(n);
+            out.resize(n, 0);
+            if n == 0 {
+                return;
+            }
+            let row_in = w * layout.bpp;
+            for (i, row) in out.chunks_exact_mut(row_out).enumerate() {
+                let o = layout.offset(0, i % h, i / h);
+                op.run(&src[o..o + row_in], row);
+            }
+        }
+        _ => {
+            out.clear();
+            unpack_generic(src, layout, size, format, ty, dst, out);
+        }
+    }
+}
+
+/// The per-pixel conversion through `decode_client` and
+/// `StorageFormat::encode`, appending to `out`.
+fn unpack_generic(
+    src: &[u8],
+    layout: &ClientLayout,
+    size: (usize, usize, usize),
+    format: u32,
+    ty: u32,
+    dst: &ImageFormat,
+    out: &mut Vec<u8>,
+) {
+    let (w, h, d) = size;
+    out.reserve(w * h * d * dst.storage.texel_size());
     let zero = [0u8; 16];
     for z in 0..d {
         for y in 0..h {
             let row = layout.offset(0, y, z);
-            if fast && dst.components.alpha {
-                match src.get(row..row + w * 4) {
-                    Some(r) => out.extend_from_slice(r),
-                    None => out.resize(out.len() + w * 4, 0),
-                }
-                continue;
-            }
             for x in 0..w {
                 let o = row + x * layout.bpp;
                 let p = src.get(o..o + layout.bpp).unwrap_or(&zero[..layout.bpp]);
                 let v = decode_client(format, ty, p);
                 let v = if dst.storage.is_color() { store_components(v, dst.components) } else { v };
-                dst.storage.encode(v, &mut out);
+                dst.storage.encode(v, out);
             }
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -1079,5 +1391,169 @@ mod tests {
         }
         let p = encode_rgb9e5([1.0, 0.5, 0.25]);
         assert_eq!(decode_rgb9e5(p), [1.0, 0.5, 0.25]);
+    }
+
+    const INTERNALS: &[u32] = &[
+        gl::R8, gl::R8_SNORM, gl::R16F, gl::R32F, gl::R8UI, gl::R8I, gl::R16UI, gl::R16I, gl::R32UI, gl::R32I,
+        gl::RG8, gl::RG8_SNORM, gl::RG16F, gl::RG32F, gl::RG8UI, gl::RG8I, gl::RG16UI, gl::RG16I, gl::RG32UI,
+        gl::RG32I, gl::RGB8, gl::SRGB8, gl::RGB565, gl::RGB8_SNORM, gl::R11F_G11F_B10F, gl::RGB9_E5, gl::RGB16F,
+        gl::RGB32F, gl::RGB8UI, gl::RGB8I, gl::RGB16UI, gl::RGB16I, gl::RGB32UI, gl::RGB32I, gl::RGBA8,
+        gl::SRGB8_ALPHA8, gl::RGBA8_SNORM, gl::RGB5_A1, gl::RGBA4, gl::RGB10_A2, gl::RGBA16F, gl::RGBA32F,
+        gl::RGBA8UI, gl::RGBA8I, gl::RGB10_A2UI, gl::RGBA16UI, gl::RGBA16I, gl::RGBA32UI, gl::RGBA32I,
+        gl::DEPTH_COMPONENT16, gl::DEPTH_COMPONENT24, gl::DEPTH_COMPONENT32F, gl::DEPTH24_STENCIL8,
+        gl::DEPTH32F_STENCIL8, gl::RGBA, gl::RGB, gl::LUMINANCE_ALPHA, gl::LUMINANCE, gl::ALPHA, gl::BGRA_EXT,
+        gl::DEPTH_COMPONENT, gl::DEPTH_STENCIL,
+    ];
+    const FORMATS: &[u32] = &[
+        gl::RGBA, gl::BGRA_EXT, gl::RGB, gl::LUMINANCE_ALPHA, gl::LUMINANCE, gl::ALPHA, gl::RED, gl::RG,
+        gl::RED_INTEGER, gl::RG_INTEGER, gl::RGB_INTEGER, gl::RGBA_INTEGER, gl::DEPTH_COMPONENT, gl::DEPTH_STENCIL,
+    ];
+    const TYPES: &[u32] = &[
+        gl::UNSIGNED_BYTE, gl::BYTE, gl::UNSIGNED_SHORT, gl::SHORT, gl::UNSIGNED_INT, gl::INT, gl::HALF_FLOAT,
+        gl::FLOAT, gl::UNSIGNED_SHORT_4_4_4_4, gl::UNSIGNED_SHORT_5_5_5_1, gl::UNSIGNED_SHORT_5_6_5,
+        gl::UNSIGNED_INT_2_10_10_10_REV, gl::UNSIGNED_INT_10F_11F_11F_REV, gl::UNSIGNED_INT_5_9_9_9_REV,
+        gl::UNSIGNED_INT_24_8, gl::FLOAT_32_UNSIGNED_INT_24_8_REV,
+    ];
+
+    /// Every (image format, client format, type) an upload accepts.
+    fn upload_combos() -> Vec<(ImageFormat, u32, u32)> {
+        let mut v = Vec::new();
+        for &i in INTERNALS {
+            for &f in FORMATS {
+                for &t in TYPES {
+                    if let Ok(img) = texture_format(i, f, t, true) {
+                        v.push((img, f, t));
+                    }
+                    if let Some(img) = sized_format(i) {
+                        if sub_image_compatible(&img, f, t) {
+                            v.push((img, f, t));
+                        }
+                    }
+                }
+            }
+        }
+        v
+    }
+
+    fn noise(n: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect()
+    }
+
+    fn compare(src: &[u8], layout: &ClientLayout, size: (usize, usize, usize), f: u32, t: u32, img: &ImageFormat) {
+        let mut fast = vec![0xaa; 7];
+        unpack_into(src, layout, size, f, t, img, &mut fast);
+        let mut generic = Vec::new();
+        unpack_generic(src, layout, size, f, t, img, &mut generic);
+        assert_eq!(fast, generic, "{:#x} {f:#x} {t:#x} {size:?} {layout:?}", img.internal);
+    }
+
+    #[test]
+    fn fast_unpack_matches_generic() {
+        let mut fast_combos = 0;
+        for (img, f, t) in upload_combos() {
+            if row_op(f, t, &img).is_none() {
+                continue;
+            }
+            fast_combos += 1;
+            for size in [(1, 1, 1), (3, 2, 1), (5, 3, 2), (17, 4, 1)] {
+                for alignment in [1, 2, 4, 8] {
+                    for (row_length, skip_pixels, skip_rows) in [(0, 0, 0), (0, 2, 1), (size.0 + 3, 1, 0), (1, 0, 2)] {
+                        for (image_height, skip_images) in [(0, 0), (size.1 + 1, 1)] {
+                            let store = PixelStore {
+                                alignment,
+                                row_length,
+                                skip_rows,
+                                skip_pixels,
+                                image_height,
+                                skip_images,
+                            };
+                            let l = client_layout(size.0, size.1, size.2, f, t, &store).unwrap();
+                            let src = noise(l.end, (f ^ t ^ img.internal) as u64 + l.end as u64);
+                            compare(&src, &l, size, f, t, &img);
+                            // A short source takes the generic path for the whole upload.
+                            compare(&src[..l.end - 1], &l, size, f, t, &img);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(fast_combos > 40, "{fast_combos}");
+    }
+
+    #[test]
+    fn fast_unpack_special_values() {
+        let store = PixelStore {
+            alignment: 4,
+            ..Default::default()
+        };
+        let halves: Vec<u8> = (0..=u16::MAX).flat_map(|h| h.to_ne_bytes()).collect();
+        let snan = [0x7f80_0001u32, 0xffa0_0000, 0x7fc0_0000, 0x7f80_0000, 0x8000_0000, 1];
+        let floats: Vec<u8> = snan.iter().flat_map(|f| f.to_ne_bytes()).collect();
+        let bytes: Vec<u8> = (0..=255u8).collect();
+        let words: Vec<u8> = [0u32, 1, 0xff, 0x100, 0xffff_ff00, 0xffff_ffff, 0x8000_0000, 0x1234_5678]
+            .iter()
+            .flat_map(|w| w.to_ne_bytes())
+            .collect();
+        for (img, f, t) in upload_combos() {
+            if row_op(f, t, &img).is_none() {
+                continue;
+            }
+            for data in [&halves[..], &floats, &bytes, &words] {
+                let bpp = pixel_size(f, t).unwrap();
+                let w = data.len() / bpp;
+                let l = client_layout(w, 1, 1, f, t, &store).unwrap();
+                compare(data, &l, (w, 1, 1), f, t, &img);
+            }
+        }
+    }
+
+    #[test]
+    fn fast_unpack_paths() {
+        let op = |i: u32, f: u32, t: u32| row_op(f, t, &texture_format(i, f, t, true).unwrap());
+        assert_eq!(op(gl::RGBA8, gl::RGBA, gl::UNSIGNED_BYTE), Some(RowOp::Copy(Fix::None)));
+        assert_eq!(op(gl::RGBA, gl::RGBA, gl::UNSIGNED_BYTE), Some(RowOp::Copy(Fix::None)));
+        assert_eq!(op(gl::BGRA_EXT, gl::BGRA_EXT, gl::UNSIGNED_BYTE), Some(RowOp::Bgra8));
+        assert_eq!(op(gl::RGB8, gl::RGB, gl::UNSIGNED_BYTE), Some(RowOp::Rgb8(255)));
+        assert_eq!(op(gl::RGB8UI, gl::RGB_INTEGER, gl::UNSIGNED_BYTE), Some(RowOp::Rgb8(1)));
+        assert_eq!(op(gl::R8, gl::RED, gl::UNSIGNED_BYTE), Some(RowOp::Copy(Fix::None)));
+        assert_eq!(op(gl::RG8, gl::RG, gl::UNSIGNED_BYTE), Some(RowOp::Copy(Fix::None)));
+        assert_eq!(op(gl::RGBA16F, gl::RGBA, gl::HALF_FLOAT), Some(RowOp::Copy(Fix::F16)));
+        assert_eq!(op(gl::RGBA32F, gl::RGBA, gl::FLOAT), Some(RowOp::Copy(Fix::F32)));
+        assert_eq!(op(gl::RGBA16UI, gl::RGBA_INTEGER, gl::UNSIGNED_SHORT), Some(RowOp::Copy(Fix::None)));
+        assert_eq!(op(gl::DEPTH_COMPONENT16, gl::DEPTH_COMPONENT, gl::UNSIGNED_SHORT), Some(RowOp::Copy(Fix::None)));
+        assert_eq!(op(gl::DEPTH24_STENCIL8, gl::DEPTH_STENCIL, gl::UNSIGNED_INT_24_8), Some(RowOp::Depth24S8));
+        assert!(matches!(op(gl::LUMINANCE, gl::LUMINANCE, gl::UNSIGNED_BYTE), Some(RowOp::Map { .. })));
+        assert!(matches!(op(gl::RGB16F, gl::RGB, gl::HALF_FLOAT), Some(RowOp::Map { .. })));
+        assert_eq!(op(gl::RGBA16F, gl::RGBA, gl::FLOAT), None);
+        assert_eq!(op(gl::RGB565, gl::RGB, gl::UNSIGNED_SHORT_5_6_5), None);
+    }
+
+    #[test]
+    fn unpack_copy_needs_whole_rows() {
+        let f = texture_format(gl::RGBA8, gl::RGBA, gl::UNSIGNED_BYTE, true).unwrap();
+        let layout = |row_length, image_height| {
+            let store = PixelStore {
+                alignment: 4,
+                row_length,
+                image_height,
+                ..Default::default()
+            };
+            client_layout(4, 3, 2, gl::RGBA, gl::UNSIGNED_BYTE, &store).unwrap()
+        };
+        assert!(unpack_is_copy(&layout(0, 0), (4, 3, 2), gl::RGBA, gl::UNSIGNED_BYTE, &f));
+        assert!(unpack_is_copy(&layout(9, 5), (4, 3, 2), gl::RGBA, gl::UNSIGNED_BYTE, &f));
+        assert_eq!(unpack_rows_per_image(&layout(9, 5), 3, 2), 5);
+        assert!(!unpack_is_copy(&layout(2, 0), (4, 3, 2), gl::RGBA, gl::UNSIGNED_BYTE, &f));
+        assert!(!unpack_is_copy(&layout(0, 2), (4, 3, 2), gl::RGBA, gl::UNSIGNED_BYTE, &f));
+        assert!(unpack_is_copy(&layout(0, 2), (4, 3, 1), gl::RGBA, gl::UNSIGNED_BYTE, &f));
+        assert!(!unpack_is_copy(&layout(0, 0), (4, 3, 2), gl::RGBA, gl::FLOAT, &f));
     }
 }

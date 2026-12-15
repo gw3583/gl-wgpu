@@ -3,6 +3,7 @@
 
 use super::{GpuBuffer, GpuTexture, Transient};
 use crate::format::StorageFormat;
+use crate::small_vec::SmallVec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Topology {
@@ -104,20 +105,60 @@ pub(crate) enum VFormat {
     Sint32(u8),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct VertexAttributeKey {
     pub format: VFormat,
     pub offset: u32,
     pub location: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct VertexLayoutKey {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct VertexBufferKey {
     pub stride: u32,
     pub instance: bool,
-    pub attributes: Vec<VertexAttributeKey>,
+    /// End of this buffer's attributes in `VertexLayouts::attributes`.
+    end: u32,
 }
 
+/// The vertex buffer layouts of a draw, one per vertex buffer, with their
+/// attributes in one list so that the whole is reused between draws.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct VertexLayouts {
+    buffers: Vec<VertexBufferKey>,
+    attributes: Vec<VertexAttributeKey>,
+}
+
+impl VertexLayouts {
+    pub fn clear(&mut self) {
+        self.buffers.clear();
+        self.attributes.clear();
+    }
+
+    pub fn push(&mut self, stride: u32, instance: bool, attributes: &[VertexAttributeKey]) {
+        self.attributes.extend_from_slice(attributes);
+        self.buffers.push(VertexBufferKey {
+            stride,
+            instance,
+            end: self.attributes.len() as u32,
+        });
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&VertexBufferKey, &[VertexAttributeKey])> + '_ {
+        let starts = std::iter::once(0).chain(self.buffers.iter().map(|b| b.end));
+        self.buffers
+            .iter()
+            .zip(starts)
+            .map(|(b, start)| (b, &self.attributes[start as usize..b.end as usize]))
+    }
+
+    pub fn set_all_instance(&mut self) {
+        for b in &mut self.buffers {
+            b.instance = true;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum BufferRef<'a> {
     Gpu(&'a GpuBuffer, u64),
     Transient(Transient),
@@ -182,6 +223,7 @@ impl SamplerKey {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum TexSource<'a> {
     Texture {
         texture: &'a GpuTexture,
@@ -195,6 +237,7 @@ pub(crate) enum TexSource<'a> {
     Incomplete(TexDim, IncompleteKind),
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct TextureBinding<'a> {
     pub texture_slot: (u32, u32),
     pub sampler_slot: (u32, u32),
@@ -219,7 +262,7 @@ pub(crate) struct Attachment<'a> {
 #[derive(Clone)]
 pub(crate) struct Target<'a> {
     /// Indexed by draw buffer.
-    pub colors: Vec<Option<Attachment<'a>>>,
+    pub colors: SmallVec<Option<Attachment<'a>>, 8>,
     pub depth_stencil: Option<Attachment<'a>>,
     /// Whether the depth and stencil attachment points are in use; a
     /// combined image attached to only one of them has the other aspect
@@ -272,14 +315,14 @@ pub(crate) struct DrawCall<'a> {
     pub target: Target<'a>,
     pub program: &'a super::GpuProgram,
     pub raster: RasterState,
-    pub vertex_layouts: Vec<VertexLayoutKey>,
-    pub vertex_buffers: Vec<BufferRef<'a>>,
+    pub vertex_layouts: &'a VertexLayouts,
+    pub vertex_buffers: SmallVec<BufferRef<'a>, 20>,
     pub index: Option<(BufferRef<'a>, IndexFormat)>,
     pub range: DrawRange,
     pub uniforms: Option<Transient>,
     /// One buffer per `LinkedProgram::uniform_blocks` entry.
     pub uniform_blocks: Vec<Transient>,
-    pub textures: Vec<TextureBinding<'a>>,
+    pub textures: SmallVec<TextureBinding<'a>, 16>,
     pub viewport: [f32; 4],
     pub depth_range: [f32; 2],
     pub scissor: [u32; 4],

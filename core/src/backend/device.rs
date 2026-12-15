@@ -45,6 +45,7 @@ pub enum ContextError {
     NoAdapter(String),
     RequestDevice(String),
     UnsupportedConfig(String),
+    Surface(String),
 }
 
 impl std::fmt::Display for ContextError {
@@ -53,6 +54,7 @@ impl std::fmt::Display for ContextError {
             ContextError::NoAdapter(s) => write!(f, "no wgpu adapter: {s}"),
             ContextError::RequestDevice(s) => write!(f, "wgpu device request failed: {s}"),
             ContextError::UnsupportedConfig(s) => write!(f, "unsupported configuration: {s}"),
+            ContextError::Surface(s) => write!(f, "window surface: {s}"),
         }
     }
 }
@@ -83,7 +85,10 @@ fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
             | wgpu::Features::VERTEX_WRITABLE_STORAGE
             | wgpu::Features::RG11B10UFLOAT_RENDERABLE
             | wgpu::Features::TEXTURE_COMPONENT_SWIZZLE
-            | wgpu::Features::DUAL_SOURCE_BLENDING)
+            | wgpu::Features::DUAL_SOURCE_BLENDING
+            | wgpu::Features::TIMESTAMP_QUERY
+            | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+            | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES)
 }
 
 fn wanted_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
@@ -99,6 +104,7 @@ fn wanted_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     l.max_samplers_per_shader_stage = a.max_samplers_per_shader_stage.min(32);
     l.max_uniform_buffer_binding_size = a.max_uniform_buffer_binding_size;
     l.max_uniform_buffers_per_shader_stage = a.max_uniform_buffers_per_shader_stage.min(16);
+    l.max_dynamic_uniform_buffers_per_pipeline_layout = a.max_dynamic_uniform_buffers_per_pipeline_layout.min(16);
     l.max_bind_groups = a.max_bind_groups.min(8);
     l.max_inter_stage_shader_variables = a.max_inter_stage_shader_variables;
     l.max_color_attachments = a.max_color_attachments.min(8);
@@ -123,8 +129,7 @@ pub fn install_error_handler(device: &wgpu::Device) -> Arc<UncapturedErrors> {
 /// Serializes Vulkan instance and device creation across threads.
 static CREATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub fn create_device(options: &AdapterOptions) -> Result<DeviceHandles, ContextError> {
-    let _guard = CREATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+fn create_instance() -> wgpu::Instance {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
     desc.backends = wgpu::Backends::VULKAN;
     // VK_EXT_debug_utils object naming crashes inside the Vulkan loader when
@@ -132,7 +137,40 @@ pub fn create_device(options: &AdapterOptions) -> Result<DeviceHandles, ContextE
     if std::env::var_os("GL_WGPU_VK_DEBUG").is_none() {
         desc.flags.remove(wgpu::InstanceFlags::DEBUG);
     }
-    let instance = wgpu::Instance::new(desc);
+    wgpu::Instance::new(desc)
+}
+
+pub fn create_device(options: &AdapterOptions) -> Result<DeviceHandles, ContextError> {
+    let _guard = CREATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let instance = create_instance();
+    request_device(&instance, options, None)
+}
+
+/// Creates a device on an adapter that can present to the window, and the
+/// window's surface.
+///
+/// # Safety
+///
+/// The handles must be valid and stay valid until the returned surface, and
+/// any surface later created from `window` by [`super::present::Presenter`],
+/// are dropped.
+pub(crate) unsafe fn create_device_for_window(
+    options: &AdapterOptions,
+    window: &super::present::WindowHandles,
+) -> Result<(DeviceHandles, super::present::Presenter), ContextError> {
+    let _guard = CREATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let instance = create_instance();
+    // SAFETY: forwarded to the caller.
+    let surface = unsafe { super::present::create_surface(&instance, window)? };
+    let dev = request_device(&instance, options, Some(&surface))?;
+    Ok((dev, super::present::Presenter::new(instance, surface, *window)))
+}
+
+fn request_device(
+    instance: &wgpu::Instance,
+    options: &AdapterOptions,
+    surface: Option<&wgpu::Surface<'static>>,
+) -> Result<DeviceHandles, ContextError> {
     let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: if options.high_performance {
             wgpu::PowerPreference::HighPerformance
@@ -140,7 +178,7 @@ pub fn create_device(options: &AdapterOptions) -> Result<DeviceHandles, ContextE
             wgpu::PowerPreference::None
         },
         force_fallback_adapter: options.force_fallback_adapter,
-        compatible_surface: None,
+        compatible_surface: surface,
         apply_limit_buckets: false,
     }))
     .map_err(|e| ContextError::NoAdapter(e.to_string()))?;

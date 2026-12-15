@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use crate::hash::FxHashMap;
 
 use super::{wgpu_format, GpuTexture, Gpu};
 use crate::format::StorageFormat;
@@ -68,8 +68,8 @@ struct Key {
 
 #[derive(Default)]
 pub(super) struct DsBlitPipelines {
-    layouts: HashMap<(bool, bool), (wgpu::BindGroupLayout, wgpu::PipelineLayout, wgpu::ShaderModule)>,
-    pipelines: HashMap<Key, wgpu::RenderPipeline>,
+    layouts: FxHashMap<(bool, bool), (wgpu::BindGroupLayout, wgpu::PipelineLayout, wgpu::ShaderModule)>,
+    pipelines: FxHashMap<Key, wgpu::RenderPipeline>,
 }
 
 /// One depth/stencil blit: rectangles in GL window coordinates, unordered

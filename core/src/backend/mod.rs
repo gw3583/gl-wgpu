@@ -2,24 +2,35 @@
 //! is mechanical.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::hash::FxHashMap;
 
 pub use wgpu;
 
+mod arena;
+mod bind_cache;
 mod device;
 mod draw;
 mod ds_blit;
 mod occlusion;
+mod present;
 mod program;
+mod timer;
 pub(crate) mod types;
 
+pub use arena::UploadStats;
 pub use device::{block_on, AdapterOptions, ContextError};
-pub(crate) use device::{create_device, install_error_handler, DeviceHandles};
+pub(crate) use device::{create_device, create_device_for_window, install_error_handler, DeviceHandles};
+pub use present::{PresentOutcome, WindowHandles};
+pub(crate) use present::Presenter;
 pub(crate) use program::GpuProgram;
 pub use ds_blit::DsBlit;
 pub use occlusion::Occlusion;
+pub use timer::{Stamp, TimestampMode};
 
 use crate::format::StorageFormat;
 use types::{Channel, ClearAspect, ClearOps, IncompleteKind, TexDim, Target, IDENTITY_SWIZZLE};
@@ -155,7 +166,8 @@ pub(crate) struct GpuTexture {
     pub layers: u32,
     pub d3: bool,
     pub samples: u32,
-    views: Mutex<HashMap<ViewKey, wgpu::TextureView>>,
+    views: Mutex<FxHashMap<ViewKey, wgpu::TextureView>>,
+    _tombstone: bind_cache::Tombstone,
 }
 
 impl GpuTexture {
@@ -244,27 +256,36 @@ pub(crate) struct GpuBuffer {
     pub id: u64,
     buffer: wgpu::Buffer,
     pub size: u64,
+    _tombstone: std::sync::Arc<bind_cache::Tombstone>,
 }
 
-/// Bytes in the per-submission transient arena.
+/// Bytes in the transient arena (`arena.rs`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Transient {
     chunk: usize,
     pub offset: u64,
     pub size: u64,
+    generation: u64,
 }
 
 struct Chunk {
+    id: u64,
     buffer: wgpu::Buffer,
     data: Vec<u8>,
     used: usize,
+    /// Bytes already uploaded.
+    flushed: usize,
+    /// Changes each time the chunk is recycled.
+    generation: u64,
+    /// The last batch that allocated from or bound the chunk.
+    batch: u64,
+    /// The last GL draw that allocated from or bound the chunk.
+    draw: u64,
 }
-
-const CHUNK_SIZE: usize = 1 << 22;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct TargetKey {
-    colors: Vec<Option<(u64, u32, u32)>>,
+    colors: crate::small_vec::SmallVec<Option<(u64, u32, u32)>, 8>,
     depth_stencil: Option<(u64, u32, u32)>,
 }
 
@@ -301,21 +322,56 @@ pub(crate) struct Gpu {
     pass: Option<wgpu::RenderPass<'static>>,
     target: Option<CurrentTarget>,
     pending: PendingClear,
-    used: HashSet<u64>,
+    used: bind_cache::FxHashSet<u64>,
     chunks: Vec<Chunk>,
     current_chunk: usize,
-    pipelines: HashMap<draw::PipelineKey, wgpu::RenderPipeline>,
-    layout_variants: HashMap<(u64, Vec<(u32, u32)>), draw::LayoutVariant>,
-    samplers: HashMap<types::SamplerKey, wgpu::Sampler>,
-    incomplete: HashMap<(TexDim, IncompleteKind), GpuTexture>,
+    /// Submissions so far.
+    batch: u64,
+    /// Arena bytes allocated since the last submission.
+    batch_bytes: usize,
+    /// GL draws begun so far; a chunk the current one uses is not recycled.
+    arena_draw: u64,
+    generation: u64,
+    pub stats: UploadStats,
+    pipelines: FxHashMap<draw::PipelineKey, wgpu::RenderPipeline>,
+    layout_variants: FxHashMap<(u64, Vec<(u32, u32)>), draw::LayoutVariant>,
+    draw_cache: draw::DrawCache,
+    /// Samplers with the id that stands for them in bind group keys.
+    samplers: bind_cache::FxHashMap<types::SamplerKey, (wgpu::Sampler, u64)>,
+    bind_groups: bind_cache::BindGroupCache,
+    incomplete: FxHashMap<(TexDim, IncompleteKind), GpuTexture>,
     internal: Option<draw::InternalPipelines>,
     occlusion: Option<occlusion::OcclusionRun>,
+    timers: Option<timer::Timers>,
     ds_blit: ds_blit::DsBlitPipelines,
     tf_placeholders: Option<(wgpu::Buffer, wgpu::Buffer)>,
     /// Whether the open pass has the occlusion query set attached.
     pass_queries: bool,
+    presenter: Option<Presenter>,
     pub internal_errors: u64,
     pub last_internal_error: Option<String>,
+    /// Queue submissions so far; the open batch becomes number
+    /// `submitted + 1`.
+    submitted: u64,
+    /// The highest submission number the GPU is known to have finished.
+    completed: Arc<AtomicU64>,
+    /// Recent submissions not known to be finished, oldest first.
+    in_flight: VecDeque<(u64, wgpu::SubmissionIndex)>,
+    /// Queue writes made since the last submission.
+    pending_writes: bool,
+    pub submit_stats: SubmitStats,
+}
+
+/// Counters of queue submissions and device polls, for tests and
+/// benchmarks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SubmitStats {
+    /// `Queue::submit` calls.
+    pub submits: u64,
+    /// `Device::poll` calls, blocking or not.
+    pub polls: u64,
+    /// Polls that waited for the GPU.
+    pub waits: u64,
 }
 
 impl Gpu {
@@ -333,22 +389,40 @@ impl Gpu {
             pass: None,
             target: None,
             pending: PendingClear::default(),
-            used: HashSet::new(),
+            used: Default::default(),
             batch_draws: 0,
             chunks: Vec::new(),
             current_chunk: 0,
-            pipelines: HashMap::new(),
-            layout_variants: HashMap::new(),
-            samplers: HashMap::new(),
-            incomplete: HashMap::new(),
+            batch: 0,
+            batch_bytes: 0,
+            arena_draw: 0,
+            generation: 0,
+            stats: UploadStats::default(),
+            pipelines: Default::default(),
+            layout_variants: Default::default(),
+            draw_cache: Default::default(),
+            samplers: Default::default(),
+            bind_groups: bind_cache::BindGroupCache::new(),
+            incomplete: Default::default(),
             internal: None,
             occlusion: None,
+            timers: None,
             ds_blit: Default::default(),
             tf_placeholders: None,
             pass_queries: false,
+            presenter: None,
             internal_errors: 0,
             last_internal_error: None,
+            submitted: 0,
+            completed: Arc::new(AtomicU64::new(0)),
+            in_flight: VecDeque::new(),
+            pending_writes: false,
+            submit_stats: SubmitStats::default(),
         }
+    }
+
+    pub(crate) fn set_presenter(&mut self, presenter: Presenter) {
+        self.presenter = Some(presenter);
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -424,8 +498,10 @@ impl Gpu {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
+        let id = self.alloc_id();
         GpuTexture {
-            id: self.alloc_id(),
+            id,
+            _tombstone: bind_cache::Tombstone::new(id, &self.bind_groups.graveyard),
             texture,
             format,
             width,
@@ -434,7 +510,7 @@ impl Gpu {
             layers,
             d3,
             samples,
-            views: Mutex::new(HashMap::new()),
+            views: Mutex::new(Default::default()),
         }
     }
 
@@ -451,11 +527,19 @@ impl Gpu {
                 | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
+        let id = self.alloc_id();
+        self.stats.buffers_created += 1;
         GpuBuffer {
-            id: self.alloc_id(),
+            id,
             buffer,
             size,
+            _tombstone: std::sync::Arc::new(bind_cache::Tombstone::new(id, &self.bind_groups.graveyard)),
         }
+    }
+
+    /// Whether commands recorded since the last submission use `buffer`.
+    pub fn buffer_busy(&self, buffer: &GpuBuffer) -> bool {
+        self.used.contains(&buffer.id)
     }
 
     /// Reads `len` bytes at `offset` (multiples of 4) back from a buffer,
@@ -475,7 +559,7 @@ impl Gpu {
         self.submit();
         let slice = staging.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        let _ = self.dev.device.poll(wgpu::PollType::wait_indefinitely());
+        self.wait_idle();
         let Ok(mapped) = slice.get_mapped_range() else {
             self.internal_error("buffer readback mapping failed".into());
             return vec![0; len as usize];
@@ -508,6 +592,7 @@ impl Gpu {
         if self.used.contains(&id) {
             self.submit();
         }
+        self.pending_writes = true;
     }
 
     /// Writes `data` (a multiple of 4 bytes) at `offset` (a multiple of 4).
@@ -517,6 +602,8 @@ impl Gpu {
         }
         self.before_queue_write(buffer.id);
         self.dev.queue.write_buffer(&buffer.buffer, offset, data);
+        self.stats.queue_writes += 1;
+        self.stats.queue_write_bytes += data.len() as u64;
     }
 
     fn queue_write(
@@ -527,6 +614,22 @@ impl Gpu {
         size: (u32, u32, u32),
         aspect: wgpu::TextureAspect,
         texel: u32,
+        data: &[u8],
+    ) {
+        self.queue_write_strided(texture, level, origin, size, aspect, (size.0 * texel, size.1), data);
+    }
+
+    /// `queue_write` of rows `pitch.0` bytes apart and images `pitch.1` rows
+    /// apart.
+    #[allow(clippy::too_many_arguments)]
+    fn queue_write_strided(
+        &mut self,
+        texture: &GpuTexture,
+        level: u32,
+        origin: (u32, u32, u32),
+        size: (u32, u32, u32),
+        aspect: wgpu::TextureAspect,
+        pitch: (u32, u32),
         data: &[u8],
     ) {
         self.before_queue_write(texture.id);
@@ -544,8 +647,8 @@ impl Gpu {
             data,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(size.0 * texel),
-                rows_per_image: Some(size.1),
+                bytes_per_row: Some(pitch.0),
+                rows_per_image: Some(pitch.1),
             },
             wgpu::Extent3d {
                 width: size.0,
@@ -599,6 +702,24 @@ impl Gpu {
             }
         }
         self.write_depth_by_draw(texture, level, origin, size, &depth);
+    }
+
+    /// `write_texture` of a colour texture from texels whose rows start
+    /// `pitch.0` bytes apart and images `pitch.1` rows apart.
+    pub fn write_texture_strided(
+        &mut self,
+        texture: &GpuTexture,
+        level: u32,
+        origin: (u32, u32, u32),
+        size: (u32, u32, u32),
+        pitch: (u32, u32),
+        data: &[u8],
+    ) {
+        debug_assert!(texture.format.is_color());
+        if size.0 == 0 || size.1 == 0 || size.2 == 0 {
+            return;
+        }
+        self.queue_write_strided(texture, level, origin, size, wgpu::TextureAspect::All, pitch, data);
     }
 
     /// Copies a box between images of two textures of the same format.
@@ -702,7 +823,7 @@ impl Gpu {
         self.submit();
         let slice = staging.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        let _ = self.dev.device.poll(wgpu::PollType::wait_indefinitely());
+        self.wait_idle();
         let row = (w * texel) as usize;
         let mut out = Vec::with_capacity(row * h as usize);
         let Ok(mapped) = slice.get_mapped_range() else {
@@ -746,47 +867,6 @@ impl Gpu {
         dst
     }
 
-    /// Copies `data` into the transient arena, which is uploaded just before
-    /// the commands that use it are submitted.
-    pub fn transient(&mut self, data: &[u8], align: u64) -> Transient {
-        let align = align.max(4) as usize;
-        let size = data.len().next_multiple_of(4).max(4);
-        let fits = |c: &Chunk| c.used.next_multiple_of(align) + size <= c.data.len();
-        if !self.chunks.get(self.current_chunk).is_some_and(fits) {
-            let next = (self.current_chunk + 1..self.chunks.len()).find(|&i| fits(&self.chunks[i]));
-            self.current_chunk = match next {
-                Some(i) => i,
-                None => {
-                    let cap = size.max(CHUNK_SIZE);
-                    let buffer = self.dev.device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("gl-wgpu transient"),
-                        size: cap as u64,
-                        usage: wgpu::BufferUsages::VERTEX
-                            | wgpu::BufferUsages::INDEX
-                            | wgpu::BufferUsages::UNIFORM
-                            | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    });
-                    self.chunks.push(Chunk {
-                        buffer,
-                        data: vec![0; cap],
-                        used: 0,
-                    });
-                    self.chunks.len() - 1
-                }
-            };
-        }
-        let chunk = &mut self.chunks[self.current_chunk];
-        let offset = chunk.used.next_multiple_of(align);
-        chunk.data[offset..offset + data.len()].copy_from_slice(data);
-        chunk.used = offset + size;
-        Transient {
-            chunk: self.current_chunk,
-            offset: offset as u64,
-            size: size as u64,
-        }
-    }
-
     fn end_pass(&mut self) {
         self.pass = None;
     }
@@ -802,24 +882,104 @@ impl Gpu {
 
     /// Submits everything recorded so far.
     pub fn submit(&mut self) {
+        let open = self.batch_open();
         self.settle();
-        for chunk in &mut self.chunks {
-            if chunk.used > 0 {
-                self.dev
-                    .queue
-                    .write_buffer(&chunk.buffer, 0, &chunk.data[..chunk.used]);
-                chunk.used = 0;
-            }
-        }
-        self.current_chunk = 0;
-        if self.chunks.len() > 8 {
-            self.chunks.truncate(8);
-        }
-        if let Some(encoder) = self.encoder.take() {
-            self.dev.queue.submit([encoder.finish()]);
+        self.resolve_timestamps();
+        self.flush_arena();
+        if open || self.encoder.is_some() {
+            let index = self.dev.queue.submit(self.encoder.take().map(|e| e.finish()));
+            self.submitted(index.clone());
+            self.timestamps_submitted(index);
         }
         self.used.clear();
         self.batch_draws = 0;
+        self.bind_groups.end_submit();
+    }
+
+    fn submitted(&mut self, index: Option<wgpu::SubmissionIndex>) {
+        self.submitted += 1;
+        self.pending_writes = false;
+        self.submit_stats.submits += 1;
+        let n = self.submitted;
+        let completed = self.completed.clone();
+        self.dev.queue.on_submitted_work_done(move || {
+            completed.fetch_max(n, Ordering::Release);
+        });
+        let done = self.completed.load(Ordering::Acquire);
+        while self.in_flight.front().is_some_and(|f| f.0 <= done) || self.in_flight.len() >= 16 {
+            self.in_flight.pop_front();
+        }
+        if let Some(index) = index {
+            self.in_flight.push_back((n, index));
+        }
+    }
+
+    /// The submission that a fence inserted now waits for: the open batch
+    /// if anything has been recorded since the last submission, otherwise
+    /// the last submission (0 when there has been none).
+    pub fn fence(&self) -> u64 {
+        self.submitted + self.batch_open() as u64
+    }
+
+    /// Whether anything has been recorded or written since the last
+    /// submission.
+    fn batch_open(&self) -> bool {
+        self.encoder.is_some() || self.pending_writes || !self.pending.is_empty() || self.batch_bytes > 0
+    }
+
+    /// Whether the GPU is known to have finished submission `fence`, without
+    /// asking the device.
+    pub fn fence_signalled(&self, fence: u64) -> bool {
+        fence <= self.completed.load(Ordering::Acquire)
+    }
+
+    /// Whether submission `fence` has finished, checking without blocking.
+    /// A fence whose batch is still open is submitted, so that repeated
+    /// checks always end up signalled.
+    pub fn fence_status(&mut self, fence: u64) -> bool {
+        if self.fence_signalled(fence) {
+            return true;
+        }
+        if fence > self.submitted {
+            self.submit();
+        } else {
+            self.poll();
+        }
+        self.fence_signalled(fence)
+    }
+
+    /// Waits up to `timeout_ns` (`u64::MAX`: forever) for submission
+    /// `fence` to finish, submitting it first if its batch is still open.
+    pub fn wait_fence(&mut self, fence: u64, timeout_ns: u64) -> bool {
+        if self.fence_signalled(fence) {
+            return true;
+        }
+        if fence > self.submitted {
+            self.submit();
+        }
+        let submission_index = self.in_flight.iter().find(|f| f.0 >= fence).map(|f| f.1.clone());
+        let timeout = (timeout_ns != u64::MAX).then(|| Duration::from_nanos(timeout_ns));
+        let r = self.poll_device(wgpu::PollType::Wait { submission_index, timeout });
+        if matches!(r, Ok(wgpu::PollStatus::QueueEmpty | wgpu::PollStatus::WaitSucceeded)) {
+            self.completed.fetch_max(fence, Ordering::Release);
+        }
+        self.fence_signalled(fence)
+    }
+
+    /// `Device::poll`, counted in `submit_stats`.
+    pub(super) fn poll_device(&mut self, ty: wgpu::PollType) -> Result<wgpu::PollStatus, wgpu::PollError> {
+        self.submit_stats.polls += 1;
+        if matches!(ty, wgpu::PollType::Wait { .. }) {
+            self.submit_stats.waits += 1;
+        }
+        self.dev.device.poll(ty)
+    }
+
+    /// Waits for everything submitted so far.
+    fn wait_idle(&mut self) {
+        if self.poll_device(wgpu::PollType::wait_indefinitely()).is_ok() {
+            self.completed.fetch_max(self.submitted, Ordering::Release);
+        }
     }
 
     /// Submits once a batch of draws has been recorded, so that wgpu's
@@ -828,30 +988,21 @@ impl Gpu {
     /// transient data.
     pub fn submit_full_batch(&mut self) {
         const BATCH_DRAWS: u32 = 2048;
-        if self.batch_draws >= BATCH_DRAWS {
+        self.arena_draw += 1;
+        if self.batch_draws >= BATCH_DRAWS || self.arena_over_budget() {
             self.submit();
         }
     }
 
-    /// Submits everything recorded so far and returns a flag that is set
-    /// once the GPU has finished it.
-    pub fn fence(&mut self) -> std::sync::Arc<AtomicBool> {
-        self.submit();
-        let flag = std::sync::Arc::new(AtomicBool::new(false));
-        let f = flag.clone();
-        self.dev.queue.on_submitted_work_done(move || f.store(true, Ordering::Release));
-        flag
-    }
-
     /// Processes finished GPU work without blocking.
     pub fn poll(&mut self) {
-        let _ = self.dev.device.poll(wgpu::PollType::Poll);
+        let _ = self.poll_device(wgpu::PollType::Poll);
     }
 
     /// `glFinish`.
     pub fn finish(&mut self) {
         self.submit();
-        let _ = self.dev.device.poll(wgpu::PollType::wait_indefinitely());
+        self.wait_idle();
     }
 
     fn target_key(target: &Target) -> TargetKey {
@@ -904,6 +1055,7 @@ impl Gpu {
         let Some(target) = &self.target else {
             return;
         };
+        self.draw_cache.new_pass();
         let pending = std::mem::take(&mut self.pending);
         let colors = target.colors.clone();
         let depth_stencil = target.depth_stencil.clone();

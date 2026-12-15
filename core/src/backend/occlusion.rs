@@ -29,6 +29,8 @@ pub struct Occlusion {
     state: Arc<Mutex<OcclusionState>>,
     mapped: Arc<AtomicUsize>,
     failed: Arc<AtomicBool>,
+    /// The submission that resolves the query.
+    submission: u64,
 }
 
 impl std::fmt::Debug for Occlusion {
@@ -100,6 +102,7 @@ impl Gpu {
             })),
             mapped: Arc::new(AtomicUsize::new(0)),
             failed: Arc::new(AtomicBool::new(false)),
+            submission: self.fence(),
         }
     }
 
@@ -133,7 +136,9 @@ impl Gpu {
         }
         if !state.mapping {
             drop(state);
-            self.submit();
+            if q.submission > self.submitted {
+                self.submit();
+            }
             state = q.state.lock().unwrap();
             state.mapping = true;
             for (buffer, _) in &state.segments {
@@ -149,13 +154,13 @@ impl Gpu {
         }
         let n = state.segments.len();
         let poll = if wait { wgpu::PollType::wait_indefinitely() } else { wgpu::PollType::Poll };
-        let _ = self.dev.device.poll(poll);
+        let _ = self.poll_device(poll);
         if q.mapped.load(Ordering::Acquire) < n {
             if !wait {
                 return None;
             }
             while q.mapped.load(Ordering::Acquire) < n {
-                let _ = self.dev.device.poll(wgpu::PollType::wait_indefinitely());
+                let _ = self.poll_device(wgpu::PollType::wait_indefinitely());
             }
         }
         if q.failed.load(Ordering::Acquire) {

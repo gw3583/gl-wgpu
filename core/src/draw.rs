@@ -6,31 +6,167 @@ use crate::backend::types::*;
 use crate::backend::Transient;
 use crate::framebuffer::draw_target_of;
 use crate::gl;
+use crate::small_vec::SmallVec;
 use crate::store::Key;
 use crate::vertex::{is_packed, type_size, CurrentAttrib, VertexAttrib};
 use crate::{Context, GlError};
 
 enum Source {
     Arrays { first: u32, count: u32 },
-    Elements {
-        indices: Vec<u32>,
-        direct: Option<(Key, usize, IndexFormat)>,
-        /// Primitive restart (`GL_PRIMITIVE_RESTART_FIXED_INDEX`) is on;
-        /// restart indices are already `RESTART`.
-        restart: bool,
-    },
+    /// Indices prepared from client memory.
+    Indices(PreparedIndices),
+    /// Indices prepared from the element buffer: its `index_cache` entry.
+    CachedIndices(Key, usize),
+}
+
+/// What an indexed draw draws, after restart handling, fan and loop
+/// rewriting and provoking-vertex rotation.
+#[derive(Clone, Copy)]
+struct IndexSummary {
+    topo: Topology,
+    count: u32,
+    /// Bound from the element buffer at this byte offset, in this format.
+    direct: Option<(usize, IndexFormat)>,
+    format: IndexFormat,
+    /// Lowest and highest index drawn, other than restart indices.
+    range: Option<(u32, u32)>,
+}
+
+pub(crate) struct PreparedIndices {
+    summary: IndexSummary,
+    /// The indices in `summary.format` when they are not bound directly.
+    bytes: Vec<u8>,
+}
+
+/// The arguments an element buffer's indices were prepared for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IndexKey {
+    mode: u32,
+    ty: u32,
+    offset: usize,
+    count: usize,
+    restart: bool,
+    flat: bool,
+}
+
+/// An element buffer's indices prepared for a draw, kept until the buffer's
+/// data changes (`Buffer::index_cache`). `prepared` is `None` when nothing is
+/// drawn; `upload` is the arena copy of `prepared.bytes`.
+pub(crate) struct IndexCacheEntry {
+    key: IndexKey,
+    prepared: Option<PreparedIndices>,
+    upload: Option<Transient>,
+}
+
+/// Index preparations kept per element buffer.
+const INDEX_CACHE_ENTRIES: usize = 16;
+
+/// Prepares `list` (with restart indices already `RESTART` when `restart`)
+/// for drawing with `mode`. `direct` is where the element buffer could be
+/// bound as is. `None` if nothing is drawn.
+fn prepare_indices(mode: u32, mut list: Vec<u32>, mut direct: Option<(usize, IndexFormat)>, restart: bool, flat: bool) -> Option<PreparedIndices> {
+    let mut topo = topology(mode);
+    if restart && list.contains(&RESTART) {
+        // wgpu restarts strips at the same fixed index as GL.
+        let native = topo.is_strip() && direct.is_some();
+        if !native {
+            let (t, split) = split_restart(mode, &list);
+            if split.is_empty() {
+                return None;
+            }
+            topo = t;
+            list = split;
+            direct = None;
+        }
+    } else {
+        // Indexed strips enable primitive restart in wgpu; without GL
+        // primitive restart a 16-bit 0xFFFF must not reach wgpu as a
+        // 16-bit index.
+        if topo.is_strip() && list.contains(&0xffff) {
+            direct = direct.filter(|d| d.1 == IndexFormat::U32);
+        }
+        if let Some((t, rewritten)) = rewrite(mode, &list) {
+            topo = t;
+            list = rewritten;
+            direct = None;
+        } else if matches!(mode, gl::TRIANGLE_FAN | gl::LINE_LOOP) {
+            return None;
+        }
+    }
+    if flat && topo != Topology::Points {
+        let (t, rotated) = last_vertex_first(topo, &list);
+        if rotated.is_empty() {
+            return None;
+        }
+        topo = t;
+        list = rotated;
+        direct = None;
+    }
+    let mut it = list.iter().copied().filter(|&i| i != RESTART);
+    let range = it.next().map(|first| it.fold((first, first), |(lo, hi), i| (lo.min(i), hi.max(i))));
+    let (bytes, format) = match direct {
+        Some((_, f)) => (Vec::new(), f),
+        None => index_bytes(&list),
+    };
+    Some(PreparedIndices {
+        summary: IndexSummary {
+            topo,
+            count: list.len() as u32,
+            direct,
+            format,
+            range,
+        },
+        bytes,
+    })
+}
+
+/// Decodes `count` indices of type `ty` at `offset` in `data` and prepares
+/// them; `element_buffer` says whether `data` is the bound element buffer.
+fn prepare_element_indices(mode: u32, data: &[u8], ty: u32, offset: usize, element_buffer: bool, restart: bool, flat: bool) -> Option<PreparedIndices> {
+    let mut indices = decode_indices(data, ty);
+    if restart {
+        let fixed = match ty {
+            gl::UNSIGNED_BYTE => 0xff,
+            gl::UNSIGNED_SHORT => 0xffff,
+            _ => u32::MAX,
+        };
+        for i in &mut indices {
+            if *i == fixed {
+                *i = RESTART;
+            }
+        }
+    }
+    let direct = if !element_buffer {
+        None
+    } else if ty == gl::UNSIGNED_SHORT && offset % 2 == 0 {
+        Some((offset, IndexFormat::U16))
+    } else if ty == gl::UNSIGNED_INT && offset % 4 == 0 {
+        Some((offset, IndexFormat::U32))
+    } else {
+        None
+    };
+    prepare_indices(mode, indices, direct, restart, flat)
+}
+
+/// Buffers reused by every draw.
+#[derive(Default)]
+pub(crate) struct DrawScratch {
+    layouts: VertexLayouts,
+    converted: Vec<u8>,
 }
 
 /// A restart index after decoding, whatever the index type.
 const RESTART: u32 = u32::MAX;
 
 /// Where one shader input location gets its data.
+#[derive(Clone, Copy)]
 enum Input {
     Direct { attrib: VertexAttrib, format: VFormat },
     Convert { attrib: VertexAttrib },
     Constant(CurrentAttrib),
 }
 
+#[derive(Clone, Copy)]
 struct InputSlot {
     location: u32,
     kind: ScalarKind,
@@ -146,11 +282,11 @@ fn read_element(a: &VertexAttrib, b: Option<&[u8]>) -> ([f64; 4], usize) {
     (out, a.size as usize)
 }
 
-fn push_converted(kind: ScalarKind, v: f64, out: &mut Vec<u8>) {
+fn converted_bytes(kind: ScalarKind, v: f64) -> [u8; 4] {
     match kind {
-        ScalarKind::Int => out.extend_from_slice(&(v as i64 as i32).to_ne_bytes()),
-        ScalarKind::Uint => out.extend_from_slice(&(v as i64 as u32).to_ne_bytes()),
-        _ => out.extend_from_slice(&(v as f32).to_ne_bytes()),
+        ScalarKind::Int => (v as i64 as i32).to_ne_bytes(),
+        ScalarKind::Uint => (v as i64 as u32).to_ne_bytes(),
+        _ => (v as f32).to_ne_bytes(),
     }
 }
 
@@ -456,38 +592,52 @@ impl Context {
             return;
         }
         let len = count as usize * size;
-        let (data, direct) = match self.vao.element_buffer {
-            Some(k) => {
-                let b = self.buffers.get(k).unwrap();
-                let Some(d) = indices.checked_add(len).and_then(|end| b.data.get(indices..end)) else {
-                    return;
-                };
-                let direct = (ty == gl::UNSIGNED_SHORT && indices % 2 == 0)
-                    .then_some((k, indices, IndexFormat::U16))
-                    .or((ty == gl::UNSIGNED_INT && indices % 4 == 0).then_some((k, indices, IndexFormat::U32)));
-                (d.to_vec(), direct)
-            }
-            None => match self.client_memory.as_ref().and_then(|m| m.read(indices, len)) {
-                Some(d) => (d.to_vec(), None),
-                None => return self.record_error(GlError::InvalidOperation),
-            },
-        };
+        if self.vao.element_buffer.is_none() && self.client_memory.as_ref().and_then(|m| m.read(indices, len)).is_none() {
+            return self.record_error(GlError::InvalidOperation);
+        }
         self.pull_draw_buffers();
-        let mut indices = decode_indices(&data, ty);
         let restart = self.state.primitive_restart_fixed_index;
-        if restart {
-            let fixed = match ty {
-                gl::UNSIGNED_BYTE => 0xff,
-                gl::UNSIGNED_SHORT => 0xffff,
-                _ => u32::MAX,
-            };
-            for i in &mut indices {
-                if *i == fixed {
-                    *i = RESTART;
+        let flat = self.current_executable().is_some_and(|e| e.linked.has_flat_varyings);
+        let source = match self.vao.element_buffer {
+            Some(k) => {
+                let key = IndexKey {
+                    mode,
+                    ty,
+                    offset: indices,
+                    count: count as usize,
+                    restart,
+                    flat,
+                };
+                let b = self.buffers.get_mut(k).unwrap();
+                let entry = match b.index_cache.iter().position(|e| e.key == key) {
+                    Some(i) => i,
+                    None => {
+                        let Some(data) = indices.checked_add(len).and_then(|end| b.data.get(indices..end)) else {
+                            return;
+                        };
+                        let prepared = prepare_element_indices(mode, data, ty, indices, true, restart, flat);
+                        if b.index_cache.len() >= INDEX_CACHE_ENTRIES {
+                            b.index_cache.remove(0);
+                        }
+                        b.index_cache.push(IndexCacheEntry {
+                            key,
+                            prepared,
+                            upload: None,
+                        });
+                        b.index_cache.len() - 1
+                    }
+                };
+                Source::CachedIndices(k, entry)
+            }
+            None => {
+                let data = self.client_memory.as_ref().and_then(|m| m.read(indices, len)).unwrap();
+                match prepare_element_indices(mode, data, ty, indices, false, restart, flat) {
+                    Some(p) => Source::Indices(p),
+                    None => return,
                 }
             }
-        }
-        self.draw_common(mode, Source::Elements { indices, direct, restart }, instances as u32);
+        };
+        self.draw_common(mode, source, instances as u32);
     }
 
     fn draw_prechecks(&mut self) -> bool {
@@ -520,9 +670,9 @@ impl Context {
     }
 
     /// Picks a source for every shader input location.
-    fn vertex_inputs(&self) -> Vec<InputSlot> {
+    fn vertex_inputs(&self) -> SmallVec<InputSlot, 16> {
         let exec = self.current_executable().unwrap();
-        let mut inputs: Vec<InputSlot> = Vec::new();
+        let mut inputs: SmallVec<InputSlot, 16> = SmallVec::new();
         for a in &exec.linked.attributes {
             let (cols, _) = a.ty.shape().unwrap_or((1, 4));
             let kind = match a.ty.scalar_kind() {
@@ -559,7 +709,7 @@ impl Context {
         }
         let max_direct = self.gpu.limits.max_vertex_buffers.saturating_sub(3) as usize;
         let mut direct = 0;
-        for slot in &mut inputs {
+        for slot in inputs.iter_mut() {
             if let Input::Direct { attrib, .. } = slot.input {
                 direct += 1;
                 if direct > max_direct {
@@ -571,26 +721,28 @@ impl Context {
     }
 
     /// Converts `attrib`'s elements `lo..=hi` to 32-bit components of
-    /// `kind`, appending element `element_of(row)` to each row of `out`.
+    /// `kind`, writing element `element_of(row)` at `offset` in each
+    /// `row_size`-byte row of `out`.
+    #[allow(clippy::too_many_arguments)]
     fn convert_attrib(
         &self,
         attrib: &VertexAttrib,
         kind: ScalarKind,
         lo: u32,
         hi: u32,
-        out: &mut [Vec<u8>],
+        out: &mut [u8],
+        row_size: usize,
+        offset: usize,
         element_of: impl Fn(usize) -> u32,
     ) -> Result<(), ()> {
         let stride = attrib.effective_stride() as usize;
         let elem = attrib.element_size() as usize;
         let start = attrib.pointer + lo as usize * stride;
         let len = (hi - lo) as usize * stride + elem;
-        let owned;
         let data: &[u8] = match attrib.buffer {
             Some(k) => {
                 let b = &self.buffers.get(k).unwrap().data;
-                owned = b.get(start.min(b.len())..(start + len).min(b.len())).unwrap_or(&[]).to_vec();
-                &owned
+                b.get(start.min(b.len())..(start + len).min(b.len())).unwrap_or(&[])
             }
             None => self
                 .client_memory
@@ -598,11 +750,11 @@ impl Context {
                 .and_then(|m| m.read(start, len))
                 .ok_or(())?,
         };
-        for (row, dst) in out.iter_mut().enumerate() {
+        for (row, dst) in out.chunks_exact_mut(row_size).enumerate() {
             let o = (element_of(row) - lo) as usize * stride;
             let (values, n) = read_element(attrib, data.get(o..o + elem));
-            for v in &values[..n] {
-                push_converted(kind, *v, dst);
+            for (i, v) in values[..n].iter().enumerate() {
+                dst[offset + i * 4..offset + i * 4 + 4].copy_from_slice(&converted_bytes(kind, *v));
             }
         }
         Ok(())
@@ -645,7 +797,7 @@ impl Context {
         self.gpu.submit_full_batch();
         let (target_w, target_h, attachment_ids, ds_format, has_color, target_samples, has_depth, has_stencil) = {
             let t = self.draw_target().unwrap();
-            let ids: Vec<u64> = t
+            let ids: SmallVec<u64, 9> = t
                 .colors
                 .iter()
                 .flatten()
@@ -683,57 +835,28 @@ impl Context {
             Source::Arrays { first, count } => (first, count),
             _ => (0, 0),
         };
-        let (mut index_list, direct_index, restart) = match source {
-            Source::Arrays { first, count } => {
-                if matches!(mode, gl::TRIANGLE_FAN | gl::LINE_LOOP) {
-                    (Some((first..first + count).collect::<Vec<_>>()), None, false)
-                } else {
-                    (None, None, false)
-                }
-            }
-            Source::Elements { indices, direct, restart } => (Some(indices), direct, restart),
-        };
-        let mut direct_index = direct_index;
-        if let Some(list) = &index_list {
-            if restart && list.contains(&RESTART) {
-                // wgpu restarts strips at the same fixed index as GL.
-                let native = topo.is_strip() && direct_index.is_some();
-                if !native {
-                    let (t, split) = split_restart(mode, list);
-                    if split.is_empty() {
-                        return;
-                    }
-                    topo = t;
-                    index_list = Some(split);
-                    direct_index = None;
-                }
-            } else {
-                // Indexed strips enable primitive restart in wgpu; without GL
-                // primitive restart a 16-bit 0xFFFF must not reach wgpu as a
-                // 16-bit index.
-                if topo.is_strip() && list.contains(&0xffff) {
-                    direct_index = direct_index.filter(|d| d.2 == IndexFormat::U32);
-                }
-                if let Some((t, rewritten)) = rewrite(mode, list) {
-                    topo = t;
-                    index_list = Some(rewritten);
-                    direct_index = None;
-                } else if matches!(mode, gl::TRIANGLE_FAN | gl::LINE_LOOP) {
-                    return;
-                }
-            }
-        }
-
         let flat = self.current_executable().is_some_and(|e| e.linked.has_flat_varyings);
-        if flat && topo != Topology::Points {
-            let list = index_list.take().unwrap_or_else(|| (arrays_first..arrays_first + arrays_count).collect());
-            let (t, rotated) = last_vertex_first(topo, &list);
-            if rotated.is_empty() {
-                return;
+        let source = match source {
+            Source::Arrays { first, count } if matches!(mode, gl::TRIANGLE_FAN | gl::LINE_LOOP) || (flat && topo != Topology::Points) => {
+                match prepare_indices(mode, (first..first + count).collect(), None, false, flat) {
+                    Some(p) => Source::Indices(p),
+                    None => return,
+                }
             }
-            topo = t;
-            index_list = Some(rotated);
-            direct_index = None;
+            s => s,
+        };
+        let indices = match &source {
+            Source::Arrays { .. } => None,
+            Source::Indices(p) => Some(p.summary),
+            Source::CachedIndices(k, i) => {
+                match self.buffers.get(*k).and_then(|b| b.index_cache.get(*i)).map(|e| e.prepared.as_ref().map(|p| p.summary)) {
+                    Some(Some(summary)) => Some(summary),
+                    _ => return,
+                }
+            }
+        };
+        if let Some(i) = &indices {
+            topo = i.topo;
         }
 
         let inputs = self.vertex_inputs();
@@ -742,12 +865,11 @@ impl Context {
         let needs_range = inputs.iter().any(per_vertex_convert);
         let (lo, hi) = if !needs_range {
             (0, 0)
-        } else if let Some(list) = &index_list {
-            let mut it = list.iter().copied().filter(|&i| i != RESTART);
-            let Some(first) = it.next() else {
+        } else if let Some(i) = &indices {
+            let Some(range) = i.range else {
                 return;
             };
-            it.fold((first, first), |(lo, hi), i| (lo.min(i), hi.max(i)))
+            range
         } else {
             (arrays_first, arrays_first + arrays_count - 1)
         };
@@ -761,65 +883,43 @@ impl Context {
             return;
         }
 
-        let mut layouts = Vec::new();
-        let mut buffers: Vec<(Option<Key>, usize, Option<Transient>)> = Vec::new();
-        let mut converted: Vec<Vec<u8>> = vec![Vec::new(); if needs_range { (hi - lo + 1) as usize } else { 0 }];
-        let mut converted_attrs = Vec::new();
+        let mut layouts = std::mem::take(&mut self.draw_scratch.layouts);
+        layouts.clear();
+        let mut buffers: SmallVec<(Option<Key>, usize, Option<Transient>), 20> = SmallVec::new();
+        let mut converted_attrs: SmallVec<VertexAttributeKey, 16> = SmallVec::new();
         let mut converted_stride = 0;
-        let mut per_instance: Vec<Vec<u8>> = vec![Vec::new(); if instanced_convert { instances as usize } else { 0 }];
-        let mut per_instance_attrs = Vec::new();
+        let mut per_instance_attrs: SmallVec<VertexAttributeKey, 16> = SmallVec::new();
         let mut per_instance_stride = 0;
-        let mut constants = Vec::new();
-        let mut constant_attrs = Vec::new();
+        let mut constants: SmallVec<u8, 256> = SmallVec::new();
+        let mut constant_attrs: SmallVec<VertexAttributeKey, 16> = SmallVec::new();
         for slot in &inputs {
             let loc = slot.location;
             match &slot.input {
                 Input::Direct { attrib, format } => {
                     let instance = attrib.divisor > 0;
                     let stride = attrib.effective_stride();
-                    layouts.push(VertexLayoutKey {
-                        stride,
-                        instance,
-                        attributes: vec![VertexAttributeKey {
-                            format: *format,
-                            offset: 0,
-                            location: loc,
-                        }],
-                    });
+                    let attribute = VertexAttributeKey {
+                        format: *format,
+                        offset: 0,
+                        location: loc,
+                    };
+                    layouts.push(stride, instance, &[attribute]);
                     let first = if instance { 0 } else { lo as usize };
                     buffers.push((attrib.buffer, attrib.pointer + first * stride as usize, None));
                 }
-                Input::Convert { attrib } if attrib.divisor > 0 => {
-                    let d = attrib.divisor;
-                    let last = (instances - 1) / d;
-                    if self
-                        .convert_attrib(attrib, slot.kind, 0, last, &mut per_instance, |r| r as u32 / d)
-                        .is_err()
-                    {
-                        return self.record_error(GlError::InvalidOperation);
-                    }
-                    let n = converted_components(attrib);
-                    per_instance_attrs.push(VertexAttributeKey {
-                        format: converted_format(slot.kind, n as u8),
-                        offset: per_instance_stride,
-                        location: loc,
-                    });
-                    per_instance_stride += n * 4;
-                }
                 Input::Convert { attrib } => {
-                    if self
-                        .convert_attrib(attrib, slot.kind, lo, hi, &mut converted, |r| lo + r as u32)
-                        .is_err()
-                    {
-                        return self.record_error(GlError::InvalidOperation);
-                    }
                     let n = converted_components(attrib);
-                    converted_attrs.push(VertexAttributeKey {
+                    let (attrs, stride) = if attrib.divisor > 0 {
+                        (&mut per_instance_attrs, &mut per_instance_stride)
+                    } else {
+                        (&mut converted_attrs, &mut converted_stride)
+                    };
+                    attrs.push(VertexAttributeKey {
                         format: converted_format(slot.kind, n as u8),
-                        offset: converted_stride,
+                        offset: *stride,
                         location: loc,
                     });
-                    converted_stride += n * 4;
+                    *stride += n * 4;
                 }
                 Input::Constant(c) => {
                     constant_attrs.push(VertexAttributeKey {
@@ -836,73 +936,94 @@ impl Context {
                         }
                         (kind, c) => {
                             for v in c.as_f64() {
-                                push_converted(kind, v, &mut constants);
+                                constants.extend(converted_bytes(kind, v));
                             }
                         }
                     }
                 }
             }
         }
-        for (rows, attrs, stride, instance) in [
-            (&converted, converted_attrs, converted_stride, false),
-            (&per_instance, per_instance_attrs, per_instance_stride, true),
-        ] {
+        let mut data = std::mem::take(&mut self.draw_scratch.converted);
+        for (attrs, row_size, instance) in [(&converted_attrs, converted_stride, false), (&per_instance_attrs, per_instance_stride, true)] {
             if attrs.is_empty() {
                 continue;
             }
-            let data: Vec<u8> = rows.concat();
+            let rows = if instance { instances } else { hi - lo + 1 } as usize;
+            data.clear();
+            data.resize(rows * row_size as usize, 0);
+            let mut offset = 0;
+            for slot in &inputs {
+                let Input::Convert { attrib } = &slot.input else { continue };
+                if (attrib.divisor > 0) != instance {
+                    continue;
+                }
+                let converted = if instance {
+                    let d = attrib.divisor;
+                    self.convert_attrib(attrib, slot.kind, 0, (instances - 1) / d, &mut data, row_size as usize, offset, |r| r as u32 / d)
+                } else {
+                    self.convert_attrib(attrib, slot.kind, lo, hi, &mut data, row_size as usize, offset, |r| lo + r as u32)
+                };
+                if converted.is_err() {
+                    return self.record_error(GlError::InvalidOperation);
+                }
+                offset += converted_components(attrib) as usize * 4;
+            }
             let t = self.gpu.transient(&data, 4);
-            layouts.push(VertexLayoutKey {
-                stride,
-                instance,
-                attributes: attrs,
-            });
+            layouts.push(row_size, instance, attrs);
             buffers.push((None, 0, Some(t)));
         }
+        self.draw_scratch.converted = data;
         if !constant_attrs.is_empty() {
             let t = self.gpu.transient(&constants, 4);
-            layouts.push(VertexLayoutKey {
-                stride: 0,
-                instance: false,
-                attributes: constant_attrs,
-            });
+            layouts.push(0, false, &constant_attrs);
             buffers.push((None, 0, Some(t)));
         }
 
         let sprites = topo == Topology::Points
             && !capturing
             && instances == 1
-            && index_list.is_none()
+            && indices.is_none()
             && !instanced_convert
             && !inputs.iter().any(|i| matches!(&i.input, Input::Direct { attrib, .. } if attrib.divisor > 0))
             && self.current_executable().is_some_and(|e| {
                 e.linked.point.as_ref().is_some_and(|p| e.linked.writes_point_size || p.point_coord_location.is_some())
             });
         if sprites {
-            for l in &mut layouts {
-                l.instance = true;
-            }
+            layouts.set_all_instance();
         }
         let base_vertex = -(lo as i64);
-        let (range, index) = match (&index_list, direct_index) {
-            (Some(list), Some((k, offset, format))) => {
+        let (range, index) = match (indices, &source) {
+            (Some(IndexSummary { direct: Some((offset, format)), count, .. }), Source::CachedIndices(k, _)) => {
                 let isz = if format == IndexFormat::U16 { 2 } else { 4 };
                 (
                     DrawRange::Indexed {
                         first: (offset / isz) as u32,
-                        count: list.len() as u32,
+                        count,
                         base_vertex: base_vertex as i32,
                     },
-                    Some((Some(k), None, format)),
+                    Some((Some(*k), None, format)),
                 )
             }
-            (Some(list), None) => {
-                let (bytes, format) = index_bytes(list);
-                let t = self.gpu.transient(&bytes, 4);
+            (Some(IndexSummary { count, format, .. }), source) => {
+                let t = match source {
+                    Source::Indices(p) => self.gpu.transient(&p.bytes, 4),
+                    Source::CachedIndices(k, i) => {
+                        let e = &mut self.buffers.get_mut(*k).unwrap().index_cache[*i];
+                        match e.upload {
+                            Some(t) if self.gpu.transient_valid(&t) => t,
+                            _ => {
+                                let t = self.gpu.transient(&e.prepared.as_ref().unwrap().bytes, 4);
+                                e.upload = Some(t);
+                                t
+                            }
+                        }
+                    }
+                    Source::Arrays { .. } => unreachable!(),
+                };
                 (
                     DrawRange::Indexed {
                         first: 0,
-                        count: list.len() as u32,
+                        count,
                         base_vertex: base_vertex as i32,
                     },
                     Some((None, Some(t), format)),
@@ -919,19 +1040,24 @@ impl Context {
         };
         let (first_instance, instances) = if sprites { (arrays_first - lo, arrays_count) } else { (0, instances) };
 
-        let mut used_buffers: Vec<Key> = buffers.iter().filter_map(|b| b.0).collect();
+        let mut used_buffers: SmallVec<Key, 20> = buffers.iter().filter_map(|b| b.0).collect();
         if let Some((Some(k), _, _)) = &index {
             used_buffers.push(*k);
         }
-        for k in &used_buffers {
-            let b = self.buffers.get_mut(*k).unwrap();
-            if b.sync(&mut self.gpu).is_none() {
-                return;
+        let mut streams: SmallVec<(Key, Option<Transient>), 20> = SmallVec::new();
+        for &k in &used_buffers {
+            if streams.iter().any(|s| s.0 == k) {
+                continue;
             }
+            let Some(source) = self.buffers.get_mut(k).unwrap().prepare_draw(&mut self.gpu) else {
+                return;
+            };
+            streams.push((k, source));
         }
+        let stream_of = |k: Key| streams.iter().find(|s| s.0 == k).and_then(|s| s.1);
 
         let exec_id = self.bindings.executable.unwrap();
-        let mut texture_units = Vec::new();
+        let mut texture_units: SmallVec<_, 16> = SmallVec::new();
         {
             let exec = &self.executables[&exec_id];
             for (u, units) in exec.linked.uniforms.iter().zip(&exec.sampler_units) {
@@ -957,7 +1083,7 @@ impl Context {
                 }
             }
         }
-        let mut texture_keys = Vec::new();
+        let mut texture_keys: SmallVec<_, 16> = SmallVec::new();
         for (slot, unit, dim, kind) in &texture_units {
             let prepared = self.prepare_texture_unit(*unit, *dim);
             let integer = matches!(kind, Some(SampleKind::Int | SampleKind::Uint));
@@ -1001,28 +1127,34 @@ impl Context {
             let align = self.gpu.limits.min_uniform_buffer_offset_alignment as u64;
             let [near, far] = self.state.depth_range;
             exec.linked.default_block.is_some().then(|| {
-                let mut d = exec.uniform_data.clone();
-                for (off, words) in &integer_params {
-                    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-                    if let Some(dst) = d.get_mut(*off as usize..*off as usize + 16) {
-                        dst.copy_from_slice(&bytes);
+                self.gpu.transient_with(exec.uniform_data.len(), align, |d| {
+                    d.copy_from_slice(&exec.uniform_data);
+                    for (off, words) in &integer_params {
+                        if let Some(dst) = d.get_mut(*off as usize..*off as usize + 16) {
+                            for (dst, w) in dst.chunks_exact_mut(4).zip(words) {
+                                dst.copy_from_slice(&w.to_le_bytes());
+                            }
+                        }
                     }
-                }
-                if let Some(off) = exec.linked.internal.depth_range {
-                    let bytes: Vec<u8> = [near, far, far - near].iter().flat_map(|v| v.to_le_bytes()).collect();
-                    if let Some(dst) = d.get_mut(off as usize..off as usize + 12) {
-                        dst.copy_from_slice(&bytes);
+                    if let Some(off) = exec.linked.internal.depth_range {
+                        if let Some(dst) = d.get_mut(off as usize..off as usize + 12) {
+                            for (dst, v) in dst.chunks_exact_mut(4).zip([near, far, far - near]) {
+                                dst.copy_from_slice(&v.to_le_bytes());
+                            }
+                        }
                     }
-                }
-                self.gpu.transient(&d, align)
+                })
             })
         };
         let viewport = [v.x as f32, v.y as f32, v.width as f32, v.height as f32];
         let point_params = self.executables[&exec_id].linked.point.is_some().then(|| {
-            let p = [1.0 / viewport[2].max(1.0), 1.0 / viewport[3].max(1.0), 1.0, MAX_POINT_SIZE, 1.0, 1.0, 0.0, 0.0];
-            let bytes: Vec<u8> = p.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let p = [1.0 / viewport[2].max(1.0), 1.0 / viewport[3].max(1.0), 1.0, MAX_POINT_SIZE, 1.0, 1.0, 0.0, 0.0f32];
             let align = self.gpu.limits.min_uniform_buffer_offset_alignment as u64;
-            self.gpu.transient(&bytes, align)
+            self.gpu.transient_with(32, align, |d| {
+                for (dst, x) in d.chunks_exact_mut(4).zip(p) {
+                    dst.copy_from_slice(&x.to_le_bytes());
+                }
+            })
         });
         let uniform_blocks: Vec<Transient> = {
             let exec = &self.executables[&exec_id];
@@ -1030,15 +1162,17 @@ impl Context {
             let mut out = Vec::new();
             for (block, &binding) in exec.linked.uniform_blocks.iter().zip(&exec.block_bindings) {
                 let size = (block.data_size as usize).next_multiple_of(16).max(16);
-                let mut bytes = vec![0u8; size];
                 let bound = self.bindings.uniform_buffers.get(binding as usize).copied().unwrap_or_default();
-                if let Some(b) = bound.buffer.and_then(|k| self.buffers.get(k)) {
-                    let start = bound.offset.min(b.data.len());
-                    let end = if bound.size == 0 { b.data.len() } else { (bound.offset + bound.size).min(b.data.len()) };
-                    let n = end.saturating_sub(start).min(size);
-                    bytes[..n].copy_from_slice(&b.data[start..start + n]);
-                }
-                out.push(self.gpu.transient(&bytes, align));
+                let buffers = &self.buffers;
+                out.push(self.gpu.transient_with(size, align, |bytes| {
+                    bytes.fill(0);
+                    if let Some(b) = bound.buffer.and_then(|k| buffers.get(k)) {
+                        let start = bound.offset.min(b.data.len());
+                        let end = if bound.size == 0 { b.data.len() } else { (bound.offset + bound.size).min(b.data.len()) };
+                        let n = end.saturating_sub(start).min(size);
+                        bytes[..n].copy_from_slice(&b.data[start..start + n]);
+                    }
+                }));
             }
             out
         };
@@ -1073,13 +1207,13 @@ impl Context {
         let raster_cull = if polygons { cull } else { 0 };
         // wgpu shares the reference and masks between faces: when they differ,
         // each face is drawn separately with the other face culled.
-        let face_passes: Vec<(u32, (u32, u32, u32))> = if !stencil_active || !polygons || front_masks == back_masks {
-            vec![(raster_cull, front_masks)]
+        let face_passes: SmallVec<(u32, (u32, u32, u32)), 2> = if !stencil_active || !polygons || front_masks == back_masks {
+            [(raster_cull, front_masks)].into_iter().collect()
         } else {
             match raster_cull {
-                gl::BACK => vec![(gl::BACK, front_masks)],
-                gl::FRONT => vec![(gl::FRONT, back_masks)],
-                _ => vec![(gl::BACK, front_masks), (gl::FRONT, back_masks)],
+                gl::BACK => [(gl::BACK, front_masks)].into_iter().collect(),
+                gl::FRONT => [(gl::FRONT, back_masks)].into_iter().collect(),
+                _ => [(gl::BACK, front_masks), (gl::FRONT, back_masks)].into_iter().collect(),
             }
         };
         let mut raster = RasterState {
@@ -1125,7 +1259,7 @@ impl Context {
         if discard && capture.is_none() {
             return;
         }
-        let unit_samplers: Vec<Option<crate::sampler::SamplerParams>> = texture_keys
+        let unit_samplers: SmallVec<Option<crate::sampler::SamplerParams>, 16> = texture_keys
             .iter()
             .map(|(_, unit, prepared, _, _)| {
                 let (k, _, _) = (*prepared)?;
@@ -1133,7 +1267,7 @@ impl Context {
             })
             .collect();
         let target = draw_target_of!(self).unwrap();
-        let textures: Vec<TextureBinding> = texture_keys
+        let textures: SmallVec<TextureBinding, 16> = texture_keys
             .iter()
             .zip(&unit_samplers)
             .map(|((slot, _, prepared, dim, kind), params)| {
@@ -1182,20 +1316,23 @@ impl Context {
                 }
             })
             .collect();
-        let vertex_buffers: Vec<BufferRef> = buffers
+        let vertex_buffers: SmallVec<BufferRef, 20> = buffers
             .iter()
             .map(|(k, offset, t)| match (k, t) {
-                (Some(k), _) => BufferRef::Gpu(
-                    self.buffers.get(*k).unwrap().gpu.as_ref().unwrap(),
-                    *offset as u64,
-                ),
+                (Some(k), _) => match stream_of(*k) {
+                    Some(s) => BufferRef::Transient(s.at(*offset as u64)),
+                    None => BufferRef::Gpu(self.buffers.get(*k).unwrap().gpu.as_ref().unwrap(), *offset as u64),
+                },
                 (None, Some(t)) => BufferRef::Transient(*t),
                 _ => unreachable!(),
             })
             .collect();
         let index = index.map(|(k, t, format)| {
             let r = match (k, t) {
-                (Some(k), _) => BufferRef::Gpu(self.buffers.get(k).unwrap().gpu.as_ref().unwrap(), 0),
+                (Some(k), _) => match stream_of(k) {
+                    Some(s) => BufferRef::Transient(s),
+                    None => BufferRef::Gpu(self.buffers.get(k).unwrap().gpu.as_ref().unwrap(), 0),
+                },
                 (None, Some(t)) => BufferRef::Transient(t),
                 _ => unreachable!(),
             };
@@ -1223,7 +1360,7 @@ impl Context {
             target,
             program: &exec.gpu,
             raster,
-            vertex_layouts: layouts,
+            vertex_layouts: &layouts,
             vertex_buffers,
             index,
             range,
@@ -1268,6 +1405,8 @@ impl Context {
                 break;
             }
         }
+        drop(call);
+        self.draw_scratch.layouts = layouts;
         if let Some(c) = capture {
             self.finish_capture(&c);
         }
@@ -1282,7 +1421,7 @@ impl Context {
 /// factor of one and the original alpha blend. In the alpha slot both
 /// constant factors give the constant alpha, and the source RGB factor is a
 /// constant, so neither pass reads a destination value the other changed.
-fn blend_passes(blend: Option<BlendKey>, color: [f32; 4]) -> Vec<(Option<BlendKey>, [f32; 4], bool)> {
+fn blend_passes(blend: Option<BlendKey>, color: [f32; 4]) -> SmallVec<(Option<BlendKey>, [f32; 4], bool), 2> {
     let class = |f: u32| match f {
         gl::CONSTANT_COLOR | gl::ONE_MINUS_CONSTANT_COLOR => 1,
         gl::CONSTANT_ALPHA | gl::ONE_MINUS_CONSTANT_ALPHA => 2,
@@ -1290,11 +1429,11 @@ fn blend_passes(blend: Option<BlendKey>, color: [f32; 4]) -> Vec<(Option<BlendKe
     };
     let constant_for = |c: u32| if c == 2 { [color[3]; 4] } else { color };
     let Some(b) = blend else {
-        return vec![(None, color, false)];
+        return [(None, color, false)].into_iter().collect();
     };
     let (src, dst) = (class(b.src_rgb), class(b.dst_rgb));
     if src == 0 || dst == 0 || src == dst || !matches!(b.eq_rgb, gl::FUNC_ADD | gl::FUNC_SUBTRACT | gl::FUNC_REVERSE_SUBTRACT) {
-        return vec![(blend, constant_for(src.max(dst)), false)];
+        return [(blend, constant_for(src.max(dst)), false)].into_iter().collect();
     }
     let scale_dst = BlendKey {
         eq_rgb: gl::FUNC_ADD,
@@ -1305,5 +1444,5 @@ fn blend_passes(blend: Option<BlendKey>, color: [f32; 4]) -> Vec<(Option<BlendKe
         ..b
     };
     let add_src = BlendKey { dst_rgb: gl::ONE, ..b };
-    vec![(Some(scale_dst), constant_for(dst), true), (Some(add_src), constant_for(src), false)]
+    [(Some(scale_dst), constant_for(dst), true), (Some(add_src), constant_for(src), false)].into_iter().collect()
 }

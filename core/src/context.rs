@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
 
 use crate::backend::{self, AdapterOptions, ContextError, Gpu, GpuTexture};
 use crate::buffer::Buffer;
 use crate::format::{self, StorageFormat};
 use crate::framebuffer::{Framebuffer, Renderbuffer};
+use crate::hash::FxHashMap;
 use crate::program::{Executable, ShaderPrograms};
 use crate::state::State;
 use crate::store::{Key, Store};
@@ -107,6 +107,8 @@ pub(crate) struct Caps {
     pub extensions: Vec<&'static str>,
     /// `GL_EXT_blend_func_extended` (wgpu `DUAL_SOURCE_BLENDING`).
     pub dual_source_blending: bool,
+    /// `GL_EXT_disjoint_timer_query` (wgpu `TIMESTAMP_QUERY`).
+    pub timer_query: bool,
 }
 
 impl Caps {
@@ -138,6 +140,7 @@ impl Caps {
             uniform_buffer_offset_alignment: limits.min_uniform_buffer_offset_alignment,
             extensions: vec!["GL_OES_packed_depth_stencil", "GL_OES_rgb8_rgba8", "GL_EXT_texture_format_BGRA8888", "GL_EXT_debug_marker"],
             dual_source_blending: false,
+            timer_query: false,
         }
     }
 }
@@ -181,12 +184,18 @@ pub struct Context {
     pub(crate) es3: bool,
     pub(crate) state: State,
     pub(crate) client_memory: Option<Box<dyn ClientMemory>>,
+    /// Reused for texel data converted from client data on upload.
+    pub(crate) upload_scratch: Vec<u8>,
     pub(crate) buffers: Store<Buffer>,
     pub(crate) textures: Store<Texture>,
     pub(crate) renderbuffers: Store<Renderbuffer>,
     pub(crate) framebuffers: Store<Framebuffer>,
     pub(crate) shader_programs: ShaderPrograms,
-    pub(crate) executables: HashMap<u64, Executable>,
+    pub(crate) executables: FxHashMap<u64, Executable>,
+    /// Per-draw scratch space and caches of the draw path (`draw.rs`).
+    pub(crate) draw_scratch: crate::draw::DrawScratch,
+    /// The draw framebuffer's completeness, kept between draws.
+    pub(crate) draw_status: crate::framebuffer::StatusCache,
     pub(crate) next_executable: u64,
     pub(crate) bindings: Bindings,
     /// The bound vertex array's state.
@@ -206,10 +215,12 @@ pub struct Context {
     /// The bound transform feedback object's state.
     pub(crate) tf: crate::transform_feedback::TfState,
     pub(crate) queries: Store<crate::query_object::QueryObject>,
-    /// Active query per target: any samples, conservative, primitives written.
-    pub(crate) active_queries: [Option<crate::query_object::ActiveQuery>; 3],
-    /// Fence sync objects by handle: set once the GPU passed the fence.
-    pub(crate) syncs: HashMap<u64, Arc<AtomicBool>>,
+    /// Active query per target: any samples, conservative, primitives
+    /// written, time elapsed.
+    pub(crate) active_queries: [Option<crate::query_object::ActiveQuery>; 4],
+    /// Fence sync objects by handle: the submission each one waits for
+    /// (`Gpu::fence`).
+    pub(crate) syncs: HashMap<u64, u64>,
     pub(crate) next_sync: u64,
     pub(crate) current_attribs: Vec<CurrentAttrib>,
     pub(crate) default_fb: Option<DefaultFramebuffer>,
@@ -217,6 +228,15 @@ pub struct Context {
     /// `GL_TEXTURE_CUBE_MAP`.
     pub(crate) default_textures: [Key; 4],
     pub(crate) compile_options_hook: Option<fn(&mut gl_wgpu_glsl::CompileOptions)>,
+}
+
+static TIMER_ABSENT_LOGGED: AtomicBool = AtomicBool::new(false);
+static TIMER_FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn log_once(flag: &AtomicBool, msg: &str) {
+    if !flag.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("gl-wgpu: {msg}");
+    }
 }
 
 impl Context {
@@ -272,6 +292,75 @@ impl Context {
         )
     }
 
+    /// Creates a context whose default framebuffer, of `config`'s format and
+    /// size, is shown in a native window by [`Context::present`]. The
+    /// adapter is one that can present to the window.
+    ///
+    /// # Safety
+    ///
+    /// `window`'s handles must be valid and stay valid until the context is
+    /// dropped.
+    pub unsafe fn new_with_window(
+        options: &AdapterOptions,
+        window: backend::WindowHandles,
+        config: &FramebufferConfig,
+        version: ApiVersion,
+    ) -> Result<Context, ContextError> {
+        // SAFETY: forwarded to the caller.
+        let (dev, presenter) = unsafe { backend::create_device_for_window(options, &window)? };
+        let mut ctx = Self::with_device(dev, Some(config), version)?;
+        ctx.gpu.set_presenter(presenter);
+        ctx.gpu.resize_surface(config.width, config.height, config.alpha_bits == 0);
+        Ok(ctx)
+    }
+
+    /// Whether the context was created with [`Context::new_with_window`].
+    pub fn has_window(&self) -> bool {
+        self.gpu.has_presenter()
+    }
+
+    /// Resizes the window surface and the default framebuffer, whose
+    /// contents are discarded. A zero width or height is allowed: the
+    /// default framebuffer keeps its old size and presenting is suspended.
+    pub fn resize_window(&mut self, width: u32, height: u32) -> Result<(), ContextError> {
+        let Some(fb) = &self.default_fb else {
+            return Err(ContextError::UnsupportedConfig("the context has no default framebuffer".into()));
+        };
+        let mut config = fb.config;
+        self.gpu.resize_surface(width, height, config.alpha_bits == 0);
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        config.width = width;
+        config.height = height;
+        self.set_default_framebuffer(Some(&config))
+    }
+
+    /// `eglSwapInterval` for the window surface: 0 presents without waiting
+    /// for the display when the surface supports it, any other value waits.
+    /// `GL_WGPU_PRESENT_MODE` overrides it. Without a window this does nothing.
+    pub fn set_swap_interval(&mut self, interval: u32) {
+        self.gpu.set_swap_interval(interval);
+    }
+
+    /// Shows the default framebuffer in the window (`eglSwapBuffers` on a
+    /// window surface). All pending work is submitted. The back buffer keeps
+    /// its contents.
+    pub fn present(&mut self) -> backend::PresentOutcome {
+        let Some(fb) = &self.default_fb else {
+            return backend::PresentOutcome::NoSurface;
+        };
+        if !self.gpu.has_presenter() {
+            return backend::PresentOutcome::NoSurface;
+        }
+        if fb.color.samples > 1 {
+            let resolved = self.gpu.resolve_texture(&fb.color);
+            self.gpu.present(&resolved)
+        } else {
+            self.gpu.present(&fb.color)
+        }
+    }
+
     pub fn api_version(&self) -> ApiVersion {
         if self.es3 {
             ApiVersion::Es3
@@ -297,6 +386,21 @@ impl Context {
             caps.dual_source_blending = true;
             caps.extensions.push("GL_EXT_blend_func_extended");
         }
+        match gpu.timestamp_mode() {
+            Some(mode) => {
+                caps.timer_query = true;
+                caps.extensions.push("GL_EXT_disjoint_timer_query");
+                if mode != backend::TimestampMode::InsidePasses {
+                    log_once(&TIMER_FALLBACK_LOGGED, &format!(
+                        "wgpu cannot write timestamps inside render passes ({mode:?}); timer query boundaries end the open render pass"
+                    ));
+                }
+            }
+            None => log_once(
+                &TIMER_ABSENT_LOGGED,
+                "wgpu TIMESTAMP_QUERY is unavailable; GL_EXT_disjoint_timer_query is not advertised",
+            ),
+        }
         let (w, h) = default_framebuffer.map_or((0, 0), |c| (c.width as i32, c.height as i32));
         let attribs = caps.max_vertex_attribs as usize;
         let uniform_bindings = caps.max_uniform_blocks_per_stage as usize * 2;
@@ -315,12 +419,15 @@ impl Context {
             es3: version == ApiVersion::Es3,
             state: State::new(w, h),
             client_memory: None,
+            upload_scratch: Vec::new(),
             buffers: Store::default(),
             textures,
             renderbuffers: Store::default(),
             framebuffers: Store::default(),
             shader_programs: ShaderPrograms::default(),
-            executables: HashMap::new(),
+            executables: Default::default(),
+            draw_scratch: Default::default(),
+            draw_status: Default::default(),
             next_executable: 1,
             bindings: Bindings {
                 array_buffer: None,
@@ -356,7 +463,7 @@ impl Context {
             default_tf: Default::default(),
             tf: Default::default(),
             queries: Store::default(),
-            active_queries: [None; 3],
+            active_queries: [None; 4],
             syncs: HashMap::new(),
             next_sync: 1,
             current_attribs: vec![CurrentAttrib::Float([0.0, 0.0, 0.0, 1.0]); attribs],
@@ -430,12 +537,14 @@ impl Context {
         let (w, h) = (fb.config.width, fb.config.height);
         if fb.color.samples > 1 {
             let target = crate::backend::types::Target {
-                colors: vec![Some(crate::backend::types::Attachment {
+                colors: [Some(crate::backend::types::Attachment {
                     texture: &fb.color,
                     level: 0,
                     layer: 0,
                     alpha_masked: false,
-                })],
+                })]
+                .into_iter()
+                .collect(),
                 depth_stencil: None,
                 depth_attached: false,
                 stencil_attached: false,
@@ -492,6 +601,23 @@ impl Context {
     /// crate built (a bug here or in the frontend), with the last message.
     pub fn internal_errors(&self) -> (u64, Option<String>) {
         (self.gpu.internal_errors, self.gpu.last_internal_error.clone())
+    }
+
+    /// Counters of buffer uploads, for benchmarks and tests.
+    pub fn upload_stats(&self) -> backend::UploadStats {
+        self.gpu.stats
+    }
+
+    /// Queue submissions and device polls so far, for benchmarks and tests.
+    pub fn submit_stats(&self) -> backend::SubmitStats {
+        self.gpu.submit_stats
+    }
+
+    /// Bind groups created for draws and clears, how many draws reused a
+    /// cached one, and how many are cached now. Set
+    /// `GL_WGPU_NO_BIND_GROUP_CACHE=1` to create one for every draw.
+    pub fn bind_group_stats(&self) -> (u64, u64, usize) {
+        self.gpu.bind_group_stats()
     }
 
     /// Records `error` as if a GL entry point had generated it, for checks a

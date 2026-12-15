@@ -27,11 +27,29 @@ ctx.set_default_framebuffer(Some(&config))?;  // new surface / resize; None = su
   framebuffer 0 to a front buffer, flipped to top-down rows (the only place
   any Y flip happens). The back buffer keeps its contents.
 - `ctx.read_front_buffer() -> Vec<u8>`: front buffer, RGBA8, top-down.
+- `unsafe Context::new_with_window(&options, WindowHandles { display, window },
+  &config, version)` (raw-window-handle 0.6 handles, valid for the context's
+  lifetime) presents framebuffer 0 to a wgpu surface:
+  `ctx.present() -> PresentOutcome` submits and shows it, flipped like
+  `swap_buffers`; `ctx.resize_window(w, h)` resizes the surface and
+  framebuffer 0 (0 suspends presenting); `ctx.set_swap_interval(n)` is
+  `eglSwapInterval` (0 prefers `Mailbox`, then `Immediate`; otherwise `Fifo`;
+  `GL_WGPU_PRESENT_MODE` overrides it).
 - `ctx.read_default_framebuffer() -> Vec<u8>`: back buffer, RGBA8, GL row
   order (row 0 = bottom), like `glReadPixels` on framebuffer 0.
 - `ctx.uncaptured_wgpu_errors() -> u64` counts wgpu validation errors that
   escaped this crate (always a bug here); `last_uncaptured_wgpu_error()`
   gives the message. Set `GL_WGPU_LOG_ERRORS=1` to print them.
+- `ctx.bind_group_stats() -> (created, hits, cached)` counts wgpu bind
+  groups created, draws and clears that reused a cached one, and the groups
+  cached now.
+- `ctx.submit_stats() -> SubmitStats { submits, polls, waits }` counts queue
+  submissions, device polls and the polls that blocked. `glFenceSync` does
+  not submit: a fence waits for the batch open when it was created, which
+  is submitted by `glFlush`, `glFinish`, a present or buffer swap, a
+  readback, a full batch, or the first `glClientWaitSync` or
+  `glGetSynciv(GL_SYNC_STATUS)` on the fence, whatever its flags and
+  timeout.
 - Vulkan debug-utils object labels are off unless `GL_WGPU_VK_DEBUG=1` (the
   Vulkan loader crashes when labels race with instance creation on another
   thread).
@@ -55,6 +73,11 @@ core (for example a negative `bufSize` in C) can record an error with
 
 Extension entry points take the extension suffix in snake case
 (`glInsertEventMarkerEXT` is `insert_event_marker_ext`).
+`GL_EXT_disjoint_timer_query` adds `gen_queries_ext`, `begin_query_ext`,
+`query_counter_ext`, `get_query_objectui64v_ext` (`-> Option<u64>`) and the
+rest of its functions; in an ES 3.0 context the ES 3.0 query functions also
+accept `GL_TIME_ELAPSED_EXT`. Without the extension the EXT functions record
+`GL_INVALID_OPERATION`.
 `set_compile_options_hook(Some(f))` lets an embedder adjust the frontend's
 `CompileOptions` (for example WebGL rules) for later `compile_shader` calls.
 

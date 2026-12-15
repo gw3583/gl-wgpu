@@ -1,7 +1,5 @@
 //! OpenGL ES 3.0 entry points (those not next to their ES 2.0 relatives).
 
-use std::sync::atomic::Ordering;
-
 use crate::context::ActiveInfo;
 use crate::gl;
 use crate::program::Values;
@@ -65,22 +63,26 @@ impl Context {
         }
         let handle = self.next_sync;
         self.next_sync += 1;
-        let signal = self.gpu.fence();
-        self.syncs.insert(handle, signal);
+        let fence = self.gpu.fence();
+        self.syncs.insert(handle, fence);
         handle
     }
     pub fn is_sync(&mut self, sync: SyncHandle) -> bool {
         self.syncs.contains_key(&sync)
     }
+    /// The fence holds no resources, so an unsignalled one is forgotten at
+    /// once.
     pub fn delete_sync(&mut self, sync: SyncHandle) {
         if sync != 0 && self.syncs.remove(&sync).is_none() {
             self.record_error(GlError::InvalidValue);
         }
     }
     /// Returns `GL_ALREADY_SIGNALED`, `GL_TIMEOUT_EXPIRED`,
-    /// `GL_CONDITION_SATISFIED` or `GL_WAIT_FAILED`.
+    /// `GL_CONDITION_SATISFIED` or `GL_WAIT_FAILED`. A fence whose commands
+    /// have not been submitted yet is submitted whatever the flags, so that
+    /// polling with a zero timeout cannot spin forever.
     pub fn client_wait_sync(&mut self, sync: SyncHandle, flags: u32, timeout: u64) -> u32 {
-        let Some(signal) = self.syncs.get(&sync).cloned() else {
+        let Some(&fence) = self.syncs.get(&sync) else {
             self.record_error(GlError::InvalidValue);
             return gl::WAIT_FAILED;
         };
@@ -88,35 +90,34 @@ impl Context {
             self.record_error(GlError::InvalidValue);
             return gl::WAIT_FAILED;
         }
-        self.gpu.poll();
-        if signal.load(Ordering::Acquire) {
+        if self.gpu.fence_signalled(fence) {
             return gl::ALREADY_SIGNALED;
         }
         if timeout == 0 {
-            return gl::TIMEOUT_EXPIRED;
+            return if self.gpu.fence_status(fence) { gl::ALREADY_SIGNALED } else { gl::TIMEOUT_EXPIRED };
         }
-        self.gpu.finish();
-        if signal.load(Ordering::Acquire) {
+        if self.gpu.wait_fence(fence, timeout) {
             gl::CONDITION_SATISFIED
         } else {
             gl::TIMEOUT_EXPIRED
         }
     }
+    /// Commands run in order on the one queue, so the server-side wait has
+    /// nothing to do.
     pub fn wait_sync(&mut self, sync: SyncHandle, flags: u32, timeout: u64) {
         if !self.syncs.contains_key(&sync) || flags != 0 || timeout != gl::TIMEOUT_IGNORED {
             self.record_error(GlError::InvalidValue);
         }
     }
     pub fn get_synciv(&mut self, sync: SyncHandle, pname: u32) -> Option<Vec<i32>> {
-        let Some(signal) = self.syncs.get(&sync).cloned() else {
+        let Some(&fence) = self.syncs.get(&sync) else {
             self.record_error(GlError::InvalidValue);
             return None;
         };
         let v = match pname {
             gl::OBJECT_TYPE => gl::SYNC_FENCE,
             gl::SYNC_STATUS => {
-                self.gpu.poll();
-                if signal.load(Ordering::Acquire) { gl::SIGNALED } else { gl::UNSIGNALED }
+                if self.gpu.fence_status(fence) { gl::SIGNALED } else { gl::UNSIGNALED }
             }
             gl::SYNC_CONDITION => gl::SYNC_GPU_COMMANDS_COMPLETE,
             gl::SYNC_FLAGS => 0,

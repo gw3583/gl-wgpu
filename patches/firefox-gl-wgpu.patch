@@ -1,0 +1,1107 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index f51ab41e7542..96bf55eb9782 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -90,6 +90,7 @@ exclude = [
+   # Excluded because these crates have their own Cargo workspaces so they can't
+   # be included in the top-level one.
+   "gfx/wr",
++  "gfx/gl-wgpu",
+ 
+   # Excluded because they are used only as dependencies, not top-level targets,
+   # so we don't need to vendor their dev-dependencies.
+@@ -347,6 +348,7 @@ toml_0_5 = { package = "toml", path = "build/rust/toml-0.5" }
+ # https://github.com/rust-lang/cargo/issues/6179
+ js-sys = { path = "build/rust/dummy-web/js-sys" }
+ wasm-bindgen = { path = "build/rust/dummy-web/wasm-bindgen" }
++wasm-bindgen-futures = { path = "build/rust/dummy-web/wasm-bindgen-futures" }
+ web-sys = { path = "build/rust/dummy-web/web-sys" }
+ 
+ 
+diff --git a/build/rust/dummy-web/wasm-bindgen-futures/Cargo.toml b/build/rust/dummy-web/wasm-bindgen-futures/Cargo.toml
+new file mode 100644
+index 000000000000..00ff995c831b
+--- /dev/null
++++ b/build/rust/dummy-web/wasm-bindgen-futures/Cargo.toml
+@@ -0,0 +1,12 @@
++[package]
++name = "wasm-bindgen-futures"
++version = "0.4.200"
++edition = "2018"
++license = "MIT OR Apache-2.0"
++
++[lib]
++path = "lib.rs"
++
++[features]
++default = ["std"]
++std = []
+diff --git a/build/rust/dummy-web/wasm-bindgen-futures/lib.rs b/build/rust/dummy-web/wasm-bindgen-futures/lib.rs
+new file mode 100644
+index 000000000000..e0032240a4d2
+--- /dev/null
++++ b/build/rust/dummy-web/wasm-bindgen-futures/lib.rs
+@@ -0,0 +1,3 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+diff --git a/build/rust/dummy-web/wasm-bindgen/Cargo.toml b/build/rust/dummy-web/wasm-bindgen/Cargo.toml
+index a285d60a7cb9..f8c7d92033ad 100644
+--- a/build/rust/dummy-web/wasm-bindgen/Cargo.toml
++++ b/build/rust/dummy-web/wasm-bindgen/Cargo.toml
+@@ -6,3 +6,7 @@ license = "MIT OR Apache-2.0"
+ 
+ [lib]
+ path = "lib.rs"
++
++[features]
++default = ["std"]
++std = []
+diff --git a/gfx/config/gfxConfigManager.cpp b/gfx/config/gfxConfigManager.cpp
+index d08817a3dfb7..3f19a2b9236d 100644
+--- a/gfx/config/gfxConfigManager.cpp
++++ b/gfx/config/gfxConfigManager.cpp
+@@ -17,6 +17,10 @@
+ #include "nsPrintfCString.h"
+ #include "nsXULAppAPI.h"
+ 
++#if defined(MOZ_GL_WGPU) && defined(MOZ_WAYLAND)
++#  include "mozilla/WidgetUtilsGtk.h"
++#endif
++
+ #ifdef XP_WIN
+ #  include "mozilla/gfx/DeviceManagerDx.h"
+ #  include "mozilla/gfx/DisplayConfigWindows.h"
+@@ -292,6 +296,16 @@ void gfxConfigManager::ConfigureWebRender() {
+                                        mFeatureWrDComp->GetFailureId());
+   }
+ 
++#if defined(MOZ_GL_WGPU) && defined(MOZ_WAYLAND)
++  // gl-wgpu renders to the window only; it has no native layers.
++  if (StaticPrefs::gfx_webrender_gl_wgpu_enabled_AtStartup() &&
++      widget::GdkIsWaylandDisplay()) {
++    mFeatureWrCompositor->ForceDisable(FeatureStatus::Unavailable,
++                                       "Not supported with gl-wgpu",
++                                       "FEATURE_FAILURE_GL_WGPU"_ns);
++  }
++#endif
++
+   // Initialize WebRender partial present config.
+   // Partial present applies to the window and to OS layer swapchains, but not
+   // to the tiles of the native compositor.
+diff --git a/gfx/webrender_bindings/Cargo.toml b/gfx/webrender_bindings/Cargo.toml
+index c0af25f267c8..21d146217685 100644
+--- a/gfx/webrender_bindings/Cargo.toml
++++ b/gfx/webrender_bindings/Cargo.toml
+@@ -23,6 +23,7 @@ wr_malloc_size_of = { path = "../wr/wr_malloc_size_of" }
+ gecko-profiler = { path = "../../tools/profiler/rust-api" }
+ static_prefs = { path = "../../modules/libpref/init/static_prefs" }
+ mozbuild = "0.1"
++gl-wgpu-gleam = { path = "../gl-wgpu/gleam", optional = true }
+ 
+ [dependencies.webrender]
+ path = "../wr/webrender"
+@@ -31,6 +32,7 @@ default-features = false
+ features = ["capture", "serialize_program", "gecko", "sw_compositor"]
+ 
+ [features]
++gl-wgpu = ["gl-wgpu-gleam"]
+ debugger = ["webrender/debugger"]
+ gecko_nightly = ["webrender/gecko_nightly"]
+ 
+diff --git a/gfx/webrender_bindings/RenderBufferTextureHost.h b/gfx/webrender_bindings/RenderBufferTextureHost.h
+index 3418b8910288..a1f919eb1370 100644
+--- a/gfx/webrender_bindings/RenderBufferTextureHost.h
++++ b/gfx/webrender_bindings/RenderBufferTextureHost.h
+@@ -19,6 +19,13 @@ class RenderBufferTextureHost final : public RenderTextureHostSWGL {
+   wr::WrExternalImage Lock(uint8_t aChannelIndex, gl::GLContext* aGL) override;
+   void Unlock() override;
+ 
++#ifdef MOZ_GL_WGPU
++  wr::WrExternalImage LockGlWgpu(uint8_t aChannelIndex) override {
++    return Lock(aChannelIndex, nullptr);
++  }
++  void UnlockGlWgpu() override { Unlock(); }
++#endif
++
+   size_t Bytes() override {
+     return mSize.width * mSize.height * BytesPerPixel(mFormat);
+   }
+diff --git a/gfx/webrender_bindings/RenderCompositor.cpp b/gfx/webrender_bindings/RenderCompositor.cpp
+index af1245480a87..773332ef5a85 100644
+--- a/gfx/webrender_bindings/RenderCompositor.cpp
++++ b/gfx/webrender_bindings/RenderCompositor.cpp
+@@ -38,6 +38,11 @@
+ #  include "mozilla/webrender/RenderCompositorNative.h"
+ #endif
+ 
++#if defined(MOZ_GL_WGPU) && defined(MOZ_WAYLAND)
++#  include "mozilla/webrender/RenderCompositorGlWgpu.h"
++#  include "mozilla/webrender/RenderThread.h"
++#endif
++
+ #ifdef MOZ_X11
+ #  include "mozilla/WidgetUtilsGtk.h"
+ #  include "mozilla/X11Util.h"
+@@ -248,6 +253,19 @@ UniquePtr<RenderCompositor> RenderCompositor::Create(
+     return RenderCompositorSWGL::Create(aWidget, aError);
+   }
+ 
++#if defined(MOZ_GL_WGPU) && defined(MOZ_WAYLAND)
++  if (RenderThread::UseGlWgpu()) {
++    UniquePtr<RenderCompositor> comp =
++        RenderCompositorGlWgpu::Create(aWidget, aError);
++    if (comp) {
++      return comp;
++    }
++    gfxCriticalNote << "gl-wgpu compositor unavailable: "
++                    << PromiseFlatCString(aError).get();
++    aError.Truncate();
++  }
++#endif
++
+ #ifdef XP_WIN
+   if (gfx::gfxVars::UseWebRenderANGLE()) {
+     return RenderCompositorANGLE::Create(aWidget, aError);
+diff --git a/gfx/webrender_bindings/RenderCompositor.h b/gfx/webrender_bindings/RenderCompositor.h
+index c6005f46014a..4d461653a03a 100644
+--- a/gfx/webrender_bindings/RenderCompositor.h
++++ b/gfx/webrender_bindings/RenderCompositor.h
+@@ -82,6 +82,11 @@ class RenderCompositor {
+ 
+   virtual gl::GLContext* gl() const { return nullptr; }
+   virtual void* swgl() const { return nullptr; }
++#ifdef MOZ_GL_WGPU
++  // The gl-wgpu context WebRender renders with, if any; gl() and swgl() are
++  // then null.
++  virtual void* glWgpu() const { return nullptr; }
++#endif
+ 
+   virtual bool MakeCurrent();
+ 
+diff --git a/gfx/webrender_bindings/RenderCompositorGlWgpu.cpp b/gfx/webrender_bindings/RenderCompositorGlWgpu.cpp
+new file mode 100644
+index 000000000000..486a4730298e
+--- /dev/null
++++ b/gfx/webrender_bindings/RenderCompositorGlWgpu.cpp
+@@ -0,0 +1,119 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#include "RenderCompositorGlWgpu.h"
++
++#include "mozilla/gfx/Logging.h"
++#include "mozilla/gfx/gfxVars.h"
++#include "mozilla/webrender/RenderThread.h"
++#include "mozilla/widget/CompositorWidget.h"
++#include "mozilla/widget/GtkCompositorWidget.h"
++#include "mozilla/widget/WaylandSurface.h"
++#include "mozilla/widget/WaylandSurfaceLock.h"
++#include "mozilla/widget/nsWaylandDisplay.h"
++#include "nsProxyRelease.h"
++
++namespace mozilla::wr {
++
++extern LazyLogModule gRenderThreadLog;
++#define LOG(...) MOZ_LOG(gRenderThreadLog, LogLevel::Debug, (__VA_ARGS__))
++
++/* static */
++UniquePtr<RenderCompositor> RenderCompositorGlWgpu::Create(
++    const RefPtr<widget::CompositorWidget>& aWidget, nsACString& aError) {
++  auto* gtkWidget = aWidget->AsGTK();
++  auto* display = widget::WaylandDisplayGet();
++  if (!gtkWidget || !display) {
++    aError.Assign("RcGlWgpu(no Wayland widget)"_ns);
++    return nullptr;
++  }
++
++  RefPtr<widget::WaylandSurface> surface;
++  wl_surface* wlSurface = nullptr;
++  if (auto lock = gtkWidget->LockSurface()) {
++    surface = lock->GetSurface();
++    wlSurface = lock->GetWaylandSurface();
++  }
++  if (!surface || !wlSurface) {
++    aError.Assign("RcGlWgpu(no wl_surface)"_ns);
++    return nullptr;
++  }
++
++  const LayoutDeviceIntSize size = aWidget->GetClientSize();
++  WrGlWgpuContext* context = wr_gl_wgpu_create_context(
++      display->GetDisplay(), wlSurface, size.width, size.height);
++  if (!context) {
++    NS_ReleaseOnMainThread("RenderCompositorGlWgpu::mSurface",
++                           surface.forget());
++    aError.Assign("RcGlWgpu(context creation failed)"_ns);
++    return nullptr;
++  }
++  wr_gl_wgpu_set_swap_interval(context,
++                               gfx::gfxVars::SwapIntervalEGL() ? 1 : 0);
++  return std::make_unique<RenderCompositorGlWgpu>(aWidget, std::move(surface),
++                                                  context, size);
++}
++
++RenderCompositorGlWgpu::RenderCompositorGlWgpu(
++    const RefPtr<widget::CompositorWidget>& aWidget,
++    RefPtr<widget::WaylandSurface>&& aSurface, WrGlWgpuContext* aContext,
++    const LayoutDeviceIntSize& aSize)
++    : RenderCompositor(aWidget),
++      mSurface(std::move(aSurface)),
++      mContext(aContext),
++      mContextSize(aSize) {
++  LOG("RenderCompositorGlWgpu::RenderCompositorGlWgpu()");
++}
++
++RenderCompositorGlWgpu::~RenderCompositorGlWgpu() {
++  LOG("RenderCompositorGlWgpu::~RenderCompositorGlWgpu()");
++  {
++    widget::WaylandSurfaceLock lock(mSurface);
++    wr_gl_wgpu_destroy_context(mContext);
++  }
++  mContext = nullptr;
++  NS_ReleaseOnMainThread("RenderCompositorGlWgpu::mSurface", mSurface.forget());
++}
++
++LayoutDeviceIntSize RenderCompositorGlWgpu::GetBufferSize() {
++  return mWidget->GetClientSize();
++}
++
++bool RenderCompositorGlWgpu::BeginFrame() {
++  const LayoutDeviceIntSize size = GetBufferSize();
++  // Sets the viewport destination of a fractionally scaled surface for this
++  // buffer size; the Vulkan present commits it.
++  if (auto* gtkWidget = mWidget->AsGTK()) {
++    gtkWidget->SetEGLNativeWindowSize(size);
++  }
++  if (size != mContextSize) {
++    if (!wr_gl_wgpu_resize(mContext, size.width, size.height)) {
++      gfxCriticalNote << "gl-wgpu failed to resize to " << size;
++      return false;
++    }
++    mContextSize = size;
++  }
++  return true;
++}
++
++RenderedFrameId RenderCompositorGlWgpu::EndFrame(
++    const nsTArray<DeviceIntRect>& aDirtyRects) {
++  RenderedFrameId frameId = GetNextRenderFrameId();
++  if (mWidget->IsHidden()) {
++    wr_gl_wgpu_flush(mContext);
++    return frameId;
++  }
++  // As with eglSwapBuffers, the present attaches and commits a buffer on the
++  // wl_surface that the main thread also uses.
++  UniquePtr<widget::WaylandSurfaceLock> lock;
++  if (auto* gtkWidget = mWidget->AsGTK()) {
++    lock = gtkWidget->LockSurface();
++  }
++  if (!wr_gl_wgpu_present(mContext)) {
++    gfxCriticalNoteOnce << "gl-wgpu present failed";
++  }
++  return frameId;
++}
++
++}  // namespace mozilla::wr
+diff --git a/gfx/webrender_bindings/RenderCompositorGlWgpu.h b/gfx/webrender_bindings/RenderCompositorGlWgpu.h
+new file mode 100644
+index 000000000000..524a51da8504
+--- /dev/null
++++ b/gfx/webrender_bindings/RenderCompositorGlWgpu.h
+@@ -0,0 +1,52 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#ifndef MOZILLA_GFX_RENDERCOMPOSITOR_GLWGPU_H
++#define MOZILLA_GFX_RENDERCOMPOSITOR_GLWGPU_H
++
++#include "mozilla/webrender/RenderCompositor.h"
++
++namespace mozilla {
++
++namespace widget {
++class WaylandSurface;
++}
++
++namespace wr {
++
++// Draw compositor for hardware WebRender on Wayland whose GL is gl-wgpu, an
++// OpenGL ES implementation on wgpu that presents through a Vulkan swapchain
++// on the widget's wl_surface. There is no GLContext: gl() and swgl() are
++// null and glWgpu() is the context WebRender renders with.
++class RenderCompositorGlWgpu final : public RenderCompositor {
++ public:
++  static UniquePtr<RenderCompositor> Create(
++      const RefPtr<widget::CompositorWidget>& aWidget, nsACString& aError);
++
++  RenderCompositorGlWgpu(const RefPtr<widget::CompositorWidget>& aWidget,
++                         RefPtr<widget::WaylandSurface>&& aSurface,
++                         WrGlWgpuContext* aContext,
++                         const LayoutDeviceIntSize& aSize);
++  virtual ~RenderCompositorGlWgpu();
++
++  bool BeginFrame() override;
++  RenderedFrameId EndFrame(const nsTArray<DeviceIntRect>& aDirtyRects) final;
++  void Pause() override {}
++  bool Resume() override { return true; }
++
++  bool MakeCurrent() override { return true; }
++  void* glWgpu() const override { return mContext; }
++
++  LayoutDeviceIntSize GetBufferSize() override;
++
++ private:
++  RefPtr<widget::WaylandSurface> mSurface;
++  WrGlWgpuContext* mContext;
++  LayoutDeviceIntSize mContextSize;
++};
++
++}  // namespace wr
++}  // namespace mozilla
++
++#endif
+diff --git a/gfx/webrender_bindings/RenderSharedSurfaceTextureHost.h b/gfx/webrender_bindings/RenderSharedSurfaceTextureHost.h
+index 461116ab1139..989b7314e43a 100644
+--- a/gfx/webrender_bindings/RenderSharedSurfaceTextureHost.h
++++ b/gfx/webrender_bindings/RenderSharedSurfaceTextureHost.h
+@@ -27,6 +27,13 @@ class RenderSharedSurfaceTextureHost final : public RenderTextureHostSWGL {
+   // RenderTextureHost
+   wr::WrExternalImage Lock(uint8_t aChannelIndex, gl::GLContext* aGL) override;
+   void Unlock() override;
++
++#ifdef MOZ_GL_WGPU
++  wr::WrExternalImage LockGlWgpu(uint8_t aChannelIndex) override {
++    return Lock(aChannelIndex, nullptr);
++  }
++  void UnlockGlWgpu() override { Unlock(); }
++#endif
+   size_t Bytes() override;
+ 
+   // RenderTextureHostSWGL
+diff --git a/gfx/webrender_bindings/RenderTextureHost.h b/gfx/webrender_bindings/RenderTextureHost.h
+index 96968acb6916..e4012ddaa62b 100644
+--- a/gfx/webrender_bindings/RenderTextureHost.h
++++ b/gfx/webrender_bindings/RenderTextureHost.h
+@@ -96,6 +96,15 @@ class RenderTextureHost {
+ 
+   virtual void UnlockSWGL() {}
+ 
++#ifdef MOZ_GL_WGPU
++  // Lock for a renderer without a GLContext (gl-wgpu). Only hosts that can
++  // return CPU data support it; the rest return an invalid image.
++  virtual wr::WrExternalImage LockGlWgpu(uint8_t aChannelIndex) {
++    return InvalidToWrExternalImage();
++  }
++  virtual void UnlockGlWgpu() {}
++#endif
++
+   virtual bool LockSWGLCompositeSurface(void* aContext,
+                                         wr::SWGLCompositeSurfaceInfo* aInfo) {
+     return false;
+diff --git a/gfx/webrender_bindings/RenderTextureHostWrapper.cpp b/gfx/webrender_bindings/RenderTextureHostWrapper.cpp
+index 4f815a187806..1c718c31f129 100644
+--- a/gfx/webrender_bindings/RenderTextureHostWrapper.cpp
++++ b/gfx/webrender_bindings/RenderTextureHostWrapper.cpp
+@@ -49,6 +49,22 @@ void RenderTextureHostWrapper::Unlock() {
+   }
+ }
+ 
++#ifdef MOZ_GL_WGPU
++wr::WrExternalImage RenderTextureHostWrapper::LockGlWgpu(
++    uint8_t aChannelIndex) {
++  if (!mTextureHost) {
++    return InvalidToWrExternalImage();
++  }
++  return mTextureHost->LockGlWgpu(aChannelIndex);
++}
++
++void RenderTextureHostWrapper::UnlockGlWgpu() {
++  if (mTextureHost) {
++    mTextureHost->UnlockGlWgpu();
++  }
++}
++#endif
++
+ wr::WrExternalImage RenderTextureHostWrapper::LockSWGL(
+     uint8_t aChannelIndex, void* aContext, RenderCompositor* aCompositor) {
+   if (!mTextureHost) {
+diff --git a/gfx/webrender_bindings/RenderTextureHostWrapper.h b/gfx/webrender_bindings/RenderTextureHostWrapper.h
+index f46d71032261..e76bdc80a71a 100644
+--- a/gfx/webrender_bindings/RenderTextureHostWrapper.h
++++ b/gfx/webrender_bindings/RenderTextureHostWrapper.h
+@@ -29,6 +29,10 @@ class RenderTextureHostWrapper final : public RenderTextureHostSWGL {
+   // RenderTextureHost
+   wr::WrExternalImage Lock(uint8_t aChannelIndex, gl::GLContext* aGL) override;
+   void Unlock() override;
++#ifdef MOZ_GL_WGPU
++  wr::WrExternalImage LockGlWgpu(uint8_t aChannelIndex) override;
++  void UnlockGlWgpu() override;
++#endif
+   void ClearCachedResources() override;
+   void PrepareForUse() override;
+   void NotifyForUse() override;
+diff --git a/gfx/webrender_bindings/RenderThread.cpp b/gfx/webrender_bindings/RenderThread.cpp
+index c6901c029a87..146151dfe1b0 100644
+--- a/gfx/webrender_bindings/RenderThread.cpp
++++ b/gfx/webrender_bindings/RenderThread.cpp
+@@ -1307,6 +1307,12 @@ void RenderThread::InitDeviceTask() {
+     return;
+   }
+ 
++#ifdef MOZ_GL_WGPU
++  if (UseGlWgpu()) {
++    return;
++  }
++#endif
++
+   nsAutoCString err;
+   CreateSingletonGL(err);
+   if (gfx::gfxVars::UseWebRenderProgramBinaryDisk()) {
+@@ -1461,6 +1467,18 @@ bool RenderThread::IsHandlingWebRenderError() {
+   return mHandlingWebRenderError;
+ }
+ 
++#ifdef MOZ_GL_WGPU
++/* static */
++bool RenderThread::UseGlWgpu() {
++#  ifdef MOZ_WAYLAND
++  return StaticPrefs::gfx_webrender_gl_wgpu_enabled_AtStartup() &&
++         widget::GdkIsWaylandDisplay() && !gfx::gfxVars::UseSoftwareWebRender();
++#  else
++  return false;
++#  endif
++}
++#endif
++
+ gl::GLContext* RenderThread::SingletonGL() {
+   nsAutoCString err;
+   auto* gl = SingletonGL(err);
+diff --git a/gfx/webrender_bindings/RenderThread.h b/gfx/webrender_bindings/RenderThread.h
+index bc9a270f1e4f..5a56d79ede37 100644
+--- a/gfx/webrender_bindings/RenderThread.h
++++ b/gfx/webrender_bindings/RenderThread.h
+@@ -323,6 +323,12 @@ class RenderThread final {
+     return mShaders.get();
+   }
+ 
++#ifdef MOZ_GL_WGPU
++  // Whether hardware WebRender renders through gl-wgpu instead of a
++  // GLContext (gfx.webrender.gl-wgpu.enabled, Wayland only).
++  static bool UseGlWgpu();
++#endif
++
+   /// Can only be called from the render thread.
+   gl::GLContext* SingletonGL(nsACString& aError);
+   gl::GLContext* SingletonGL();
+diff --git a/gfx/webrender_bindings/RendererOGL.cpp b/gfx/webrender_bindings/RendererOGL.cpp
+index 01e6dc65dd26..ae03a83e7128 100644
+--- a/gfx/webrender_bindings/RendererOGL.cpp
++++ b/gfx/webrender_bindings/RendererOGL.cpp
+@@ -4,6 +4,9 @@
+ 
+ #include "RendererOGL.h"
+ 
++#include <time.h>
++#include <unistd.h>
++
+ #include "GLContext.h"
+ #include "base/task.h"
+ #include "mozilla/Logging.h"
+@@ -20,6 +23,7 @@
+ #include "mozilla/webrender/RenderCompositor.h"
+ #include "mozilla/webrender/RenderTextureHost.h"
+ #include "mozilla/widget/CompositorWidget.h"
++#include "nsPrintfCString.h"
+ 
+ #ifdef MOZ_WIDGET_ANDROID
+ #  include "mozilla/layers/AndroidHardwareBuffer.h"
+@@ -32,6 +36,24 @@
+ namespace mozilla {
+ namespace wr {
+ 
++#ifdef XP_LINUX
++// Wall-clock and thread CPU time, in milliseconds. The CPU clock does not
++// advance while the thread is blocked.
++struct RenderClock {
++  double mWall;
++  double mCpu;
++
++  static RenderClock Now() {
++    auto read = [](clockid_t aId) {
++      timespec ts;
++      clock_gettime(aId, &ts);
++      return ts.tv_sec * 1000.0 + ts.tv_nsec / 1000000.0;
++    };
++    return {read(CLOCK_MONOTONIC), read(CLOCK_THREAD_CPUTIME_ID)};
++  }
++};
++#endif
++
+ class RendererRecordedFrame final : public layers::RecordedFrame {
+  public:
+   RendererRecordedFrame(const TimeStamp& aTimeStamp, wr::Renderer* aRenderer,
+@@ -96,6 +118,15 @@ wr::WrExternalImage wr_renderer_lock_external_image(void* aObj,
+     return texture->Lock(aChannelIndex, gl);
+   } else if (auto* swgl = renderer->swgl()) {
+     return texture->LockSWGL(aChannelIndex, swgl, renderer->GetCompositor());
++#ifdef MOZ_GL_WGPU
++  } else if (renderer->glWgpu()) {
++    wr::WrExternalImage image = texture->LockGlWgpu(aChannelIndex);
++    if (image.image_type == wr::WrExternalImageType::Invalid) {
++      gfxCriticalNoteOnce << "gl-wgpu cannot lock ExternalImage for extId:"
++                          << AsUint64(aId);
++    }
++    return image;
++#endif
+   } else {
+     gfxCriticalNoteOnce
+         << "No GL or SWGL context available to lock ExternalImage for extId:"
+@@ -117,6 +148,10 @@ void wr_renderer_unlock_external_image(void* aObj, wr::ExternalImageId aId,
+     texture->Unlock();
+   } else if (renderer->swgl()) {
+     texture->UnlockSWGL();
++#ifdef MOZ_GL_WGPU
++  } else if (renderer->glWgpu()) {
++    texture->UnlockGlWgpu();
++#endif
+   }
+ }
+ 
+@@ -135,10 +170,28 @@ RendererOGL::RendererOGL(RefPtr<RenderThread>&& aThread,
+   MOZ_ASSERT(mRenderer);
+   MOZ_ASSERT(mBridge);
+   MOZ_COUNT_CTOR(RendererOGL);
++#ifdef XP_LINUX
++  // MOZ_WR_SWAP_LOG names a file that receives, for every frame, the wall
++  // and thread CPU time of the WebRender render call and of EndFrame.
++  if (const char* path = getenv("MOZ_WR_SWAP_LOG")) {
++    nsPrintfCString name("%s.%d.%" PRIu64 ".csv", path, getpid(),
++                         wr::AsUint64(mWindowId));
++    mSwapLog = fopen(name.get(), "w");
++    if (mSwapLog) {
++      fputs("Render wall ms,Render CPU ms,Swap wall ms,Swap CPU ms\n",
++            mSwapLog);
++    }
++  }
++#endif
+ }
+ 
+ RendererOGL::~RendererOGL() {
+   MOZ_COUNT_DTOR(RendererOGL);
++#ifdef XP_LINUX
++  if (mSwapLog) {
++    fclose(mSwapLog);
++  }
++#endif
+ #ifdef MOZ_WIDGET_ANDROID
+   if (mPendingScreenPixelsRequest) {
+     mPendingScreenPixelsRequest->mPromise->Reject(NS_ERROR_ABORT, __func__);
+@@ -259,9 +312,15 @@ RenderedFrameId RendererOGL::UpdateAndRender(
+ 
+   nsTArray<DeviceIntRect> dirtyRects;
+   bool didRasterize = false;
++#ifdef XP_LINUX
++  const RenderClock renderStart = RenderClock::Now();
++#endif
+   bool rendered =
+       wr_renderer_render(mRenderer, size.width, size.height, bufferAge,
+                          aOutStats, &dirtyRects, &didRasterize);
++#ifdef XP_LINUX
++  const RenderClock renderEnd = RenderClock::Now();
++#endif
+   FlushPipelineInfo();
+ 
+   // Track whether any tiles were rasterized for reftest support.
+@@ -318,7 +377,20 @@ RenderedFrameId RendererOGL::UpdateAndRender(
+     // the contents of the back buffer before any calls to SwapBuffers which
+     // might invalidate it.
+     MaybeRecordFrame(mLastPipelineInfo);
++#ifdef XP_LINUX
++    const RenderClock swapStart = RenderClock::Now();
++#endif
+     frameId = mCompositor->EndFrame(dirtyRects);
++#ifdef XP_LINUX
++    if (mSwapLog) {
++      const RenderClock swapEnd = RenderClock::Now();
++      fprintf(mSwapLog, "%.4f,%.4f,%.4f,%.4f\n",
++              renderEnd.mWall - renderStart.mWall,
++              renderEnd.mCpu - renderStart.mCpu,
++              swapEnd.mWall - swapStart.mWall, swapEnd.mCpu - swapStart.mCpu);
++      fflush(mSwapLog);
++    }
++#endif
+     MOZ_ASSERT(needPostRenderCall);
+     mCompositor->GetWidget()->PostRender(&widgetContext);
+   }
+@@ -422,6 +494,10 @@ gl::GLContext* RendererOGL::gl() const { return mCompositor->gl(); }
+ 
+ void* RendererOGL::swgl() const { return mCompositor->swgl(); }
+ 
++#ifdef MOZ_GL_WGPU
++void* RendererOGL::glWgpu() const { return mCompositor->glWgpu(); }
++#endif
++
+ void RendererOGL::SetFrameStartTime(const TimeStamp& aTime) {
+   if (mFrameStartTime) {
+     // frame start time is already set. This could happen when multiple
+diff --git a/gfx/webrender_bindings/RendererOGL.h b/gfx/webrender_bindings/RendererOGL.h
+index 984bf164b10b..91aa966a3324 100644
+--- a/gfx/webrender_bindings/RendererOGL.h
++++ b/gfx/webrender_bindings/RendererOGL.h
+@@ -136,6 +136,10 @@ class RendererOGL {
+ 
+   void* swgl() const;
+ 
++#ifdef MOZ_GL_WGPU
++  void* glWgpu() const;
++#endif
++
+   bool EnsureAsyncScreenshot();
+ 
+  protected:
+@@ -160,6 +164,9 @@ class RendererOGL {
+   layers::CompositorBridgeParent* mBridge;
+   wr::WindowId mWindowId;
+   TimeStamp mFrameStartTime;
++#ifdef XP_LINUX
++  FILE* mSwapLog = nullptr;
++#endif
+   // RenderCompositor::IsPaused() describes platform surface state and remains
+   // false for normal GTK windows. Track the higher-level Pause/Resume lifecycle
+   // separately so paused-window resource trimming is platform-independent.
+diff --git a/gfx/webrender_bindings/WebRenderAPI.cpp b/gfx/webrender_bindings/WebRenderAPI.cpp
+index c2300fd34610..0117cc2ef3bd 100644
+--- a/gfx/webrender_bindings/WebRenderAPI.cpp
++++ b/gfx/webrender_bindings/WebRenderAPI.cpp
+@@ -262,11 +262,19 @@ RefPtr<WebRenderAPI::CreatePromise> WebRenderAPI::Create(
+         auto* const swgl = compositor->swgl();
+         auto* const gl =
+             (compositor->gl() && !swgl) ? compositor->gl() : nullptr;
++#ifdef MOZ_GL_WGPU
++        // gl-wgpu has no program binaries, and the shared shaders belong to
++        // another context.
++        auto* const glWgpu = compositor->glWgpu();
++#else
++        void* const glWgpu = nullptr;
++#endif
+         RenderThread* const renderThread = RenderThread::Get();
+-        auto* const progCache = (renderThread->GetProgramCache() && !swgl)
+-                                    ? renderThread->GetProgramCache()->Raw()
+-                                    : nullptr;
+-        auto* const shaders = (renderThread->GetShaders() && !swgl)
++        auto* const progCache =
++            (renderThread->GetProgramCache() && !swgl && !glWgpu)
++                ? renderThread->GetProgramCache()->Raw()
++                : nullptr;
++        auto* const shaders = (renderThread->GetShaders() && !swgl && !glWgpu)
+                                   ? renderThread->GetShaders()->RawShaders()
+                                   : nullptr;
+ 
+@@ -303,8 +311,8 @@ RefPtr<WebRenderAPI::CreatePromise> WebRenderAPI::Create(
+                 aWindowKind == WindowKind::MAIN, supportLowPriorityTransactions,
+                 supportLowPriorityThreadpool, gfx::gfxVars::UseGLSwizzle(),
+                 gfx::gfxVars::UseWebRenderScissoredCacheClears(), swgl, gl,
+-                compositor->SurfaceOriginIsTopLeft(), progCache, shaders,
+-                renderThread->ThreadPool().Raw(),
++                glWgpu, compositor->SurfaceOriginIsTopLeft(), progCache,
++                shaders, renderThread->ThreadPool().Raw(),
+                 renderThread->ThreadPoolLP().Raw(),
+                 renderThread->MemoryChunkPool(),
+                 renderThread->GetRenderBackendPool(),
+diff --git a/gfx/webrender_bindings/cbindgen.toml b/gfx/webrender_bindings/cbindgen.toml
+index c11ddebe41eb..ef852626c3e3 100644
+--- a/gfx/webrender_bindings/cbindgen.toml
++++ b/gfx/webrender_bindings/cbindgen.toml
+@@ -44,6 +44,7 @@ bitflags = true
+ "target_os = windows" = "XP_WIN"
+ "target_os = macos" = "XP_MACOSX"
+ "target_os = android" = "ANDROID"
++"feature = gl-wgpu" = "MOZ_GL_WGPU"
+ 
+ [export.rename]
+ "ThinVec" = "nsTArray"
+diff --git a/gfx/webrender_bindings/moz.build b/gfx/webrender_bindings/moz.build
+index a86d45d253d2..ed7f4271ad31 100644
+--- a/gfx/webrender_bindings/moz.build
++++ b/gfx/webrender_bindings/moz.build
+@@ -107,6 +107,14 @@ if CONFIG["MOZ_WAYLAND"]:
+         "RenderCompositorNative.cpp",
+     ]
+ 
++if CONFIG["MOZ_GL_WGPU"] and CONFIG["MOZ_WAYLAND"]:
++    EXPORTS.mozilla.webrender += [
++        "RenderCompositorGlWgpu.h",
++    ]
++    SOURCES += [
++        "RenderCompositorGlWgpu.cpp",
++    ]
++
+ if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk"):
+     CXXFLAGS += CONFIG["FT2_CFLAGS"]
+ 
+diff --git a/gfx/webrender_bindings/src/bindings.rs b/gfx/webrender_bindings/src/bindings.rs
+index 01d61ece7e20..0205f335c5ff 100644
+--- a/gfx/webrender_bindings/src/bindings.rs
++++ b/gfx/webrender_bindings/src/bindings.rs
+@@ -1837,6 +1837,16 @@ pub extern "C" fn wr_glyph_raster_thread_delete(thread: *mut WrGlyphRasterThread
+     thread.0.shut_down();
+ }
+ 
++#[cfg(feature = "gl-wgpu")]
++fn gl_wgpu_gl(ctx: *mut c_void) -> Rc<dyn gl::Gl> {
++    crate::gl_wgpu_bindings::gl_wgpu_context_gl(ctx)
++}
++
++#[cfg(not(feature = "gl-wgpu"))]
++fn gl_wgpu_gl(_ctx: *mut c_void) -> Rc<dyn gl::Gl> {
++    panic!("gl-wgpu context passed to a build without the gl-wgpu feature");
++}
++
+ // Call MakeCurrent before this.
+ #[no_mangle]
+ pub extern "C" fn wr_window_new(
+@@ -1850,6 +1860,7 @@ pub extern "C" fn wr_window_new(
+     allow_scissored_cache_clears: bool,
+     swgl_context: *mut c_void,
+     gl_context: *mut c_void,
++    gl_wgpu_context: *mut c_void,
+     surface_origin_is_top_left: bool,
+     program_cache: Option<&mut WrProgramCache>,
+     shaders: Option<&mut WrShaders>,
+@@ -1887,6 +1898,8 @@ pub extern "C" fn wr_window_new(
+         let ctx = swgl::Context::from(swgl_context);
+         ctx.make_current();
+         (Rc::new(ctx) as Rc<dyn gl::Gl>, Some(ctx))
++    } else if !gl_wgpu_context.is_null() {
++        (gl_wgpu_gl(gl_wgpu_context), None)
+     } else {
+         let gl = unsafe {
+             if gl_context.is_null() {
+diff --git a/gfx/webrender_bindings/src/gl_wgpu_bindings.rs b/gfx/webrender_bindings/src/gl_wgpu_bindings.rs
+new file mode 100644
+index 000000000000..27fb2f7d86dc
+--- /dev/null
++++ b/gfx/webrender_bindings/src/gl_wgpu_bindings.rs
+@@ -0,0 +1,88 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++use gl_wgpu_gleam::core::raw_window_handle::{
++    RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
++};
++use gl_wgpu_gleam::core::PresentOutcome;
++use gl_wgpu_gleam::GlWgpu;
++use gleam::gl;
++
++use std::os::raw::c_void;
++use std::ptr::{self, NonNull};
++use std::rc::Rc;
++
++/// An OpenGL ES 3.0 context implemented on wgpu, presenting to a Wayland
++/// surface. Owned by RenderCompositorGlWgpu and used on the render thread only.
++pub struct WrGlWgpuContext(Rc<GlWgpu>);
++
++/// Returns null on failure. `wl_display` and `wl_surface` must outlive the
++/// context and every Gl handed out by `gl_wgpu_context_gl`.
++#[no_mangle]
++pub unsafe extern "C" fn wr_gl_wgpu_create_context(
++    wl_display: *mut c_void,
++    wl_surface: *mut c_void,
++    width: i32,
++    height: i32,
++) -> *mut WrGlWgpuContext {
++    let (Some(display), Some(surface)) = (NonNull::new(wl_display), NonNull::new(wl_surface)) else {
++        return ptr::null_mut();
++    };
++    let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(display));
++    let window = RawWindowHandle::Wayland(WaylandWindowHandle::new(surface));
++    match GlWgpu::new_with_window(display, window, width, height) {
++        Ok(ctx) => Box::into_raw(Box::new(WrGlWgpuContext(ctx))),
++        Err(e) => {
++            warn!("gl-wgpu context creation failed: {:?}", e);
++            ptr::null_mut()
++        },
++    }
++}
++
++#[no_mangle]
++pub unsafe extern "C" fn wr_gl_wgpu_destroy_context(ctx: *mut WrGlWgpuContext) {
++    if !ctx.is_null() {
++        drop(Box::from_raw(ctx));
++    }
++}
++
++#[no_mangle]
++pub unsafe extern "C" fn wr_gl_wgpu_resize(ctx: &WrGlWgpuContext, width: i32, height: i32) -> bool {
++    match ctx.0.resize(width, height) {
++        Ok(()) => true,
++        Err(e) => {
++            warn!("gl-wgpu resize to {}x{} failed: {:?}", width, height, e);
++            false
++        },
++    }
++}
++
++#[no_mangle]
++pub unsafe extern "C" fn wr_gl_wgpu_set_swap_interval(ctx: &WrGlWgpuContext, interval: u32) {
++    ctx.0.set_swap_interval(interval);
++}
++
++#[no_mangle]
++pub unsafe extern "C" fn wr_gl_wgpu_flush(ctx: &WrGlWgpuContext) {
++    gl::Gl::flush(&*ctx.0);
++}
++
++/// Returns false if presenting failed; a frame skipped because the window is
++/// occluded, zero-sized or not ready in time is not a failure.
++#[no_mangle]
++pub unsafe extern "C" fn wr_gl_wgpu_present(ctx: &WrGlWgpuContext) -> bool {
++    match ctx.0.present() {
++        PresentOutcome::Failed => {
++            let message = ctx.0.context().internal_errors().1;
++            warn!("gl-wgpu present failed: {:?}", message);
++            false
++        },
++        _ => true,
++    }
++}
++
++pub fn gl_wgpu_context_gl(ctx: *mut c_void) -> Rc<dyn gl::Gl> {
++    let ctx = unsafe { &*(ctx as *const WrGlWgpuContext) };
++    ctx.0.clone()
++}
+diff --git a/gfx/webrender_bindings/src/lib.rs b/gfx/webrender_bindings/src/lib.rs
+index 1a8e376583f2..d492edb90d99 100644
+--- a/gfx/webrender_bindings/src/lib.rs
++++ b/gfx/webrender_bindings/src/lib.rs
+@@ -9,6 +9,8 @@ extern crate app_units;
+ extern crate bincode;
+ extern crate euclid;
+ extern crate gecko_profiler;
++#[cfg(feature = "gl-wgpu")]
++extern crate gl_wgpu_gleam;
+ extern crate gleam;
+ extern crate nsstring;
+ extern crate num_cpus;
+@@ -40,5 +42,7 @@ mod program_cache;
+ 
+ #[allow(non_snake_case)]
+ pub mod bindings;
++#[cfg(feature = "gl-wgpu")]
++mod gl_wgpu_bindings;
+ pub mod moz2d_renderer;
+ mod swgl_bindings;
+diff --git a/gfx/wr/webrender/src/profiler.rs b/gfx/wr/webrender/src/profiler.rs
+index 8c924f9a0465..b5a981c8097c 100644
+--- a/gfx/wr/webrender/src/profiler.rs
++++ b/gfx/wr/webrender/src/profiler.rs
+@@ -347,8 +347,53 @@ pub const PATH_CLIPS: usize = 147;
+ 
+ pub const NUM_PROFILER_EVENTS: usize = 148;
+ 
++/// Writes the counters recorded for each frame as a CSV row to the file
++/// named by the WR_PROFILER_LOG environment variable, suffixed with the
++/// process id and an index for each profiler in the process.
++struct FrameLog {
++    file: std::io::BufWriter<std::fs::File>,
++    gpu_time_ms: Option<f64>,
++}
++
++impl FrameLog {
++    fn new(counters: &[Counter]) -> Option<Self> {
++        static NEXT_INDEX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++        let path = std::env::var_os("WR_PROFILER_LOG")?;
++        let index = NEXT_INDEX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        let mut path = path.into_string().ok()?;
++        write!(path, ".{}.{}.csv", std::process::id(), index).ok()?;
++        let mut file = std::io::BufWriter::new(std::fs::File::create(path).ok()?);
++        let mut header = String::from("Time ms");
++        for counter in counters {
++            write!(header, ",{} {}", counter.name.replace(',', ";"), counter.unit).ok()?;
++        }
++        std::io::Write::write_all(&mut file, header.as_bytes()).ok()?;
++        std::io::Write::write_all(&mut file, b"\n").ok()?;
++        Some(FrameLog { file, gpu_time_ms: None })
++    }
++
++    fn write_frame(&mut self, time_ms: f64, events: &[Event]) {
++        let mut row = format!("{:.3}", time_ms);
++        for (id, evt) in events.iter().enumerate() {
++            row.push(',');
++            let value = match *evt {
++                Event::Value(val) => Some(val),
++                _ if id == GPU_TIME => self.gpu_time_ms.take(),
++                _ => None,
++            };
++            if let Some(val) = value {
++                let _ = write!(row, "{}", val);
++            }
++        }
++        row.push('\n');
++        let _ = std::io::Write::write_all(&mut self.file, row.as_bytes());
++        let _ = std::io::Write::flush(&mut self.file);
++    }
++}
++
+ pub struct Profiler {
+     counters: Vec<Counter>,
++    frame_log: Option<FrameLog>,
+     gpu_frames: ProfilerFrameCollection,
+     frame_stats: ProfilerFrameCollection,
+     slow_scroll_frames: ProfilerFrameCollection,
+@@ -584,7 +629,10 @@ impl Profiler {
+             counters.push(Counter::new(descriptor));
+         }
+ 
++        let frame_log = FrameLog::new(&counters);
++
+         Profiler {
++            frame_log,
+             gpu_frames: ProfilerFrameCollection::new(),
+             frame_stats: ProfilerFrameCollection::new(),
+             slow_scroll_frames: ProfilerFrameCollection::new(),
+@@ -810,6 +858,9 @@ impl Profiler {
+ 
+         let gpu_time = ns_to_ms(gpu_time_ns);
+         self.counters[GPU_TIME].set_f64(gpu_time);
++        if let Some(log) = &mut self.frame_log {
++            log.gpu_time_ms = Some(gpu_time);
++        }
+         if gpu_time > 12.0 {
+             self.slow_frame_gpu_count += 1;
+         }
+@@ -920,6 +971,10 @@ impl Profiler {
+     }
+ 
+     pub fn set_counters(&mut self, counters: &mut TransactionProfile) {
++        if let Some(log) = &mut self.frame_log {
++            let time_ms = ns_to_ms(zeitstempel::now() - self.start);
++            log.write_frame(time_ms, &counters.events);
++        }
+         for (id, evt) in counters.events.iter_mut().enumerate() {
+             if let Event::Value(val) = *evt {
+                 self.counters[id].set(val);
+diff --git a/modules/libpref/init/StaticPrefList.yaml b/modules/libpref/init/StaticPrefList.yaml
+index fb25dde85414..7e0b84f9a880 100644
+--- a/modules/libpref/init/StaticPrefList.yaml
++++ b/modules/libpref/init/StaticPrefList.yaml
+@@ -9210,6 +9210,15 @@
+   value: false
+   mirror: once
+ 
++#ifdef MOZ_GL_WGPU
++# Render hardware WebRender through gl-wgpu (OpenGL ES on wgpu/Vulkan)
++# instead of EGL. Wayland only; research prototype.
++- name: gfx.webrender.gl-wgpu.enabled
++  type: bool
++  value: false
++  mirror: once
++#endif
++
+ #ifdef XP_WIN
+ # Whether to use the D3D11 RenderCompositor when using WebRender software backend
+ - name: gfx.webrender.software.d3d11
+diff --git a/supply-chain/config.toml b/supply-chain/config.toml
+index bd1784e156ea..6e02591ce398 100644
+--- a/supply-chain/config.toml
++++ b/supply-chain/config.toml
+@@ -421,6 +421,10 @@ audit-as-crates-io = false
+ [policy.webrender_build]
+ audit-as-crates-io = false
+ 
++[policy.wgpu]
++audit-as-crates-io = true
++notes = "Upstream project which we pin."
++
+ [policy.wgpu-core]
+ audit-as-crates-io = true
+ notes = "Upstream project which we pin."
+@@ -528,6 +532,10 @@ criteria = "safe-to-deploy"
+ version = "1.3.3"
+ criteria = "safe-to-deploy"
+ 
++[[exemptions.concurrent-queue]]
++version = "2.5.0"
++criteria = "safe-to-deploy"
++
+ [[exemptions.coreaudio-sys]]
+ version = "0.2.10"
+ criteria = "safe-to-deploy"
+@@ -758,6 +766,10 @@ criteria = "safe-to-deploy"
+ version = "1.2.3"
+ criteria = "safe-to-deploy"
+ 
++[[exemptions.renderdoc-sys]]
++version = "1.1.0"
++criteria = "safe-to-deploy"
++
+ [[exemptions.replace_with]]
+ version = "0.1.7"
+ criteria = "safe-to-deploy"
+@@ -850,6 +862,10 @@ criteria = "safe-to-deploy"
+ version = "0.3.9"
+ criteria = "safe-to-deploy"
+ 
++[[exemptions.wgpu]]
++version = "30.0.0@git:bce463b5194ae1b28e05c1b7afc90af586df9210"
++criteria = "safe-to-deploy"
++
+ [[exemptions.winapi]]
+ version = "0.3.9"
+ criteria = "safe-to-deploy"
+diff --git a/toolkit/library/rust/gkrust-features.mozbuild b/toolkit/library/rust/gkrust-features.mozbuild
+index b7f675ddd2b0..81721c4fcb16 100644
+--- a/toolkit/library/rust/gkrust-features.mozbuild
++++ b/toolkit/library/rust/gkrust-features.mozbuild
+@@ -18,6 +18,9 @@ if CONFIG["MOZ_TSAN"]:
+ if CONFIG["MOZ_WEBRENDER_DEBUGGER"]:
+     gkrust_features += ["webrender_debugger"]
+ 
++if CONFIG["MOZ_GL_WGPU"]:
++    gkrust_features += ["gl_wgpu"]
++
+ if CONFIG["NIGHTLY_BUILD"]:
+     gkrust_features += ["gecko_nightly"]
+ 
+diff --git a/toolkit/library/rust/shared/Cargo.toml b/toolkit/library/rust/shared/Cargo.toml
+index 3775a4e4e4b1..17bfabe3aeee 100644
+--- a/toolkit/library/rust/shared/Cargo.toml
++++ b/toolkit/library/rust/shared/Cargo.toml
+@@ -185,6 +185,7 @@ for_xul = [
+     "rusqlite/in_gecko"
+ ]
+ webrender_debugger = ["webrender_bindings/debugger"]
++gl_wgpu = ["webrender_bindings/gl-wgpu"]
+ gecko_nightly = ["webrender_bindings/gecko_nightly"]
+ shell_windows = ["dep:shell_windows"]
+ backgroundtaskregistrar = ["dep:backgroundtaskregistrar"]
+diff --git a/toolkit/moz.configure b/toolkit/moz.configure
+index 0aeca2c6cd31..f1bb19195c10 100644
+--- a/toolkit/moz.configure
++++ b/toolkit/moz.configure
+@@ -1280,6 +1280,22 @@ def webrender_debugger(value):
+ set_config("MOZ_WEBRENDER_DEBUGGER", webrender_debugger)
+ set_define("MOZ_WEBRENDER_DEBUGGER", webrender_debugger)
+ 
++
++# OpenGL ES on wgpu prototype for WebRender
++# ==============================================================
++
++option("--enable-gl-wgpu", help="Build the gl-wgpu WebRender backend prototype")
++
++
++@depends("--enable-gl-wgpu")
++def gl_wgpu(value):
++    if value:
++        return True
++
++
++set_config("MOZ_GL_WGPU", gl_wgpu)
++set_define("MOZ_GL_WGPU", gl_wgpu)
++
+ # Additional system headers defined at the application level
+ # ==============================================================
+ 

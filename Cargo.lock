@@ -190,6 +190,7 @@ version = "0.1.0"
 dependencies = [
  "gl-wgpu-glsl",
  "naga",
+ "raw-window-handle",
  "wgpu",
 ]
 

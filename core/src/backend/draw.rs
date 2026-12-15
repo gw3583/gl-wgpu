@@ -1,22 +1,92 @@
-use std::collections::HashMap;
+use crate::hash::FxHashMap;
 
 use gl_wgpu_glsl::ScalarKind;
 
 use super::program::BindingKind;
 use super::types::*;
-use super::{block_on, wgpu_format, Gpu, GpuTexture, ViewKey};
+use super::{block_on, wgpu_format, Gpu, GpuTexture, Transient, ViewKey};
 use crate::format::{SampleKind, StorageFormat};
 use crate::gl;
+use crate::small_vec::SmallVec;
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+/// Colour targets a pipeline can have.
+const MAX_TARGETS: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct PipelineKey {
     program: u64,
-    layouts: Vec<VertexLayoutKey>,
+    /// Interned `VertexLayouts` and unfilterable binding list.
+    layouts: u32,
+    unfilterable: u32,
     raster: RasterState,
-    colors: Vec<Option<(StorageFormat, bool)>>,
+    colors: [Option<(StorageFormat, bool)>; MAX_TARGETS],
+    color_count: u8,
     depth_stencil: Option<StorageFormat>,
     samples: u32,
+}
+
+/// Lookup state and scratch space kept between draws.
+#[derive(Default)]
+pub(super) struct DrawCache {
+    layout_ids: FxHashMap<VertexLayouts, u32>,
+    /// The last layouts looked up, to skip hashing when they repeat.
+    last_layouts: Option<(VertexLayouts, u32)>,
+    unfilterable_ids: FxHashMap<Vec<(u32, u32)>, u32>,
+    /// The pipeline of the last draw.
+    current: Option<(PipelineKey, wgpu::RenderPipeline)>,
     unfilterable: Vec<(u32, u32)>,
+    groups: Vec<wgpu::BindGroup>,
+    offsets: Vec<u32>,
+    offset_ends: Vec<usize>,
+    pass: PassState,
+}
+
+/// What draws have set in the open render pass, so that unchanged state is
+/// not set again.
+#[derive(Default)]
+struct PassState {
+    pipeline: Option<PipelineKey>,
+    groups: Vec<wgpu::BindGroup>,
+    offsets: Vec<u32>,
+    offset_ends: Vec<usize>,
+    /// Buffer or arena chunk id, offset and size.
+    vertex_buffers: SmallVec<Option<(u64, u64, u64)>, 20>,
+    index: Option<(u64, u64, u64, IndexFormat)>,
+    viewport: Option<[f32; 6]>,
+    scissor: Option<[u32; 4]>,
+    stencil_reference: Option<u32>,
+    blend_constant: Option<[f32; 4]>,
+}
+
+impl DrawCache {
+    /// Forgets the state set in the previous render pass.
+    pub(super) fn new_pass(&mut self) {
+        let p = &mut self.pass;
+        p.pipeline = None;
+        p.groups.clear();
+        p.offsets.clear();
+        p.offset_ends.clear();
+        p.vertex_buffers.clear();
+        p.index = None;
+        p.viewport = None;
+        p.scissor = None;
+        p.stencil_reference = None;
+        p.blend_constant = None;
+    }
+}
+
+fn buffer_id(chunks: &[super::Chunk], r: &BufferRef) -> (u64, u64, u64) {
+    match r {
+        BufferRef::Gpu(b, offset) => (b.id, *offset, b.size.saturating_sub(*offset)),
+        BufferRef::Transient(t) => (chunks[t.chunk].id, t.offset, t.size),
+    }
+}
+
+fn slice_of<'a>(chunks: &'a [super::Chunk], r: &'a BufferRef) -> (&'a wgpu::Buffer, u64, u64) {
+    match r {
+        BufferRef::Gpu(b, offset) => (&b.buffer, *offset, b.size.saturating_sub(*offset)),
+        BufferRef::Transient(t) => (&chunks[t.chunk].buffer, t.offset, t.size),
+    }
 }
 
 /// A program's bind group layouts with some float textures switched to
@@ -46,15 +116,15 @@ pub(super) struct InternalPipelines {
     module: wgpu::ShaderModule,
     clear_layout: wgpu::BindGroupLayout,
     clear_pipeline_layout: wgpu::PipelineLayout,
-    clear: HashMap<ClearKey, wgpu::RenderPipeline>,
+    clear: FxHashMap<ClearKey, wgpu::RenderPipeline>,
     blit_layout: wgpu::BindGroupLayout,
     blit_pipeline_layout: wgpu::PipelineLayout,
-    blit: HashMap<(&'static str, StorageFormat), wgpu::RenderPipeline>,
+    blit: FxHashMap<(&'static str, StorageFormat), wgpu::RenderPipeline>,
     blit3d_layout: wgpu::BindGroupLayout,
     blit3d_pipeline_layout: wgpu::PipelineLayout,
     depth_layouts: [wgpu::BindGroupLayout; 2],
     depth_pipeline_layouts: [wgpu::PipelineLayout; 2],
-    depth: HashMap<(StorageFormat, bool), wgpu::RenderPipeline>,
+    depth: FxHashMap<(StorageFormat, bool), wgpu::RenderPipeline>,
     linear: wgpu::Sampler,
 }
 
@@ -375,7 +445,14 @@ impl Gpu {
             });
             let clear_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: None,
-                entries: &[uniform_entry(0)],
+                entries: &[bgl_entry(
+                    0,
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: None,
+                    },
+                )],
             });
             let clear_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: None,
@@ -434,22 +511,24 @@ impl Gpu {
                 module,
                 clear_layout,
                 clear_pipeline_layout,
-                clear: HashMap::new(),
+                clear: Default::default(),
                 blit_layout,
                 blit_pipeline_layout,
-                blit: HashMap::new(),
+                blit: Default::default(),
                 blit3d_layout,
                 blit3d_pipeline_layout,
                 depth_layouts,
                 depth_pipeline_layouts,
-                depth: HashMap::new(),
+                depth: Default::default(),
                 linear,
             });
         }
         self.internal.as_mut().unwrap()
     }
 
-    fn sampler(&mut self, key: SamplerKey, non_filtering: bool) -> wgpu::Sampler {
+    /// The sampler for `key` and the id that identifies it in bind group
+    /// keys.
+    fn sampler(&mut self, key: SamplerKey, non_filtering: bool) -> &(wgpu::Sampler, u64) {
         let key = if non_filtering {
             SamplerKey {
                 min_filter: gl::NEAREST,
@@ -459,10 +538,10 @@ impl Gpu {
         } else {
             key
         };
-        let device = &self.dev.device;
-        self.samplers
-            .entry(key)
-            .or_insert_with(|| {
+        if !self.samplers.contains_key(&key) {
+            let id = self.alloc_id();
+            let sampler = {
+                let device = &self.dev.device;
                 let min_lod = f32::from_bits(key.min_lod_bits).clamp(0.0, 32.0);
                 let max_lod = f32::from_bits(key.max_lod_bits).clamp(min_lod, 32.0);
                 device.create_sampler(&wgpu::SamplerDescriptor {
@@ -478,8 +557,10 @@ impl Gpu {
                     compare: (key.compare != 0).then(|| compare(key.compare)),
                     ..Default::default()
                 })
-            })
-            .clone()
+            };
+            self.samplers.insert(key, (sampler, id));
+        }
+        &self.samplers[&key]
     }
 
     /// The program's layouts with the texture bindings in `unfilterable`
@@ -521,18 +602,70 @@ impl Gpu {
         &self.layout_variants[&key]
     }
 
-    fn pipeline(&mut self, call: &DrawCall, unfilterable: &[(u32, u32)]) -> Option<wgpu::RenderPipeline> {
+    fn layouts_id(&mut self, layouts: &VertexLayouts) -> u32 {
+        let cache = &mut self.draw_cache;
+        if let Some((l, id)) = &cache.last_layouts {
+            if l == layouts {
+                return *id;
+            }
+        }
+        let id = match cache.layout_ids.get(layouts) {
+            Some(&id) => id,
+            None => {
+                let id = cache.layout_ids.len() as u32;
+                cache.layout_ids.insert(layouts.clone(), id);
+                id
+            }
+        };
+        match &mut cache.last_layouts {
+            Some((l, i)) => {
+                l.clone_from(layouts);
+                *i = id;
+            }
+            None => cache.last_layouts = Some((layouts.clone(), id)),
+        }
+        id
+    }
+
+    fn unfilterable_id(&mut self, unfilterable: &[(u32, u32)]) -> u32 {
+        if unfilterable.is_empty() {
+            return 0;
+        }
+        let ids = &mut self.draw_cache.unfilterable_ids;
+        if let Some(&id) = ids.get(unfilterable) {
+            return id;
+        }
+        let id = ids.len() as u32 + 1;
+        ids.insert(unfilterable.to_vec(), id);
+        id
+    }
+
+    /// Makes the pipeline for `call` `draw_cache.current`.
+    fn pipeline(&mut self, call: &DrawCall, unfilterable: &[(u32, u32)]) -> Option<()> {
+        if call.target.colors.len() > MAX_TARGETS {
+            self.internal_error("too many colour targets".into());
+            return None;
+        }
+        let mut colors = [None; MAX_TARGETS];
+        for (c, a) in colors.iter_mut().zip(call.target.colors.iter()) {
+            *c = a.map(|a| (a.texture.format, a.alpha_masked));
+        }
         let key = PipelineKey {
             program: call.program.id,
-            layouts: call.vertex_layouts.clone(),
+            layouts: self.layouts_id(call.vertex_layouts),
+            unfilterable: self.unfilterable_id(unfilterable),
             raster: call.raster,
-            colors: call.target.colors.iter().map(|c| c.map(|a| (a.texture.format, a.alpha_masked))).collect(),
+            colors,
+            color_count: call.target.colors.len() as u8,
             depth_stencil: call.target.depth_stencil_format(),
             samples: call.target.samples,
-            unfilterable: unfilterable.to_vec(),
         };
+        if self.draw_cache.current.as_ref().is_some_and(|(k, _)| *k == key) {
+            return Some(());
+        }
         if let Some(p) = self.pipelines.get(&key) {
-            return Some(p.clone());
+            self.draw_cache.current = Some((key, p.clone()));
+            return Some(());
         }
         let pipeline_layout = if unfilterable.is_empty() {
             call.program.layout.clone()
@@ -540,11 +673,11 @@ impl Gpu {
             self.layout_variant(call.program, unfilterable).layout.clone()
         };
         let r = &call.raster;
-        let attributes: Vec<Vec<wgpu::VertexAttribute>> = key
-            .layouts
+        let attributes: Vec<Vec<wgpu::VertexAttribute>> = call
+            .vertex_layouts
             .iter()
-            .map(|l| {
-                l.attributes
+            .map(|(_, attributes)| {
+                attributes
                     .iter()
                     .map(|a| wgpu::VertexAttribute {
                         format: vertex_format(a.format).unwrap_or(wgpu::VertexFormat::Float32x4),
@@ -554,11 +687,11 @@ impl Gpu {
                     .collect()
             })
             .collect();
-        let buffers: Vec<Option<wgpu::VertexBufferLayout>> = key
-            .layouts
+        let buffers: Vec<Option<wgpu::VertexBufferLayout>> = call
+            .vertex_layouts
             .iter()
             .zip(&attributes)
-            .map(|(l, a)| Some(wgpu::VertexBufferLayout {
+            .map(|((l, _), a)| Some(wgpu::VertexBufferLayout {
                 array_stride: l.stride as u64,
                 step_mode: if l.instance {
                     wgpu::VertexStepMode::Instance
@@ -610,8 +743,7 @@ impl Gpu {
                 },
             }
         });
-        let targets: Vec<Option<wgpu::ColorTargetState>> = key
-            .colors
+        let targets: Vec<Option<wgpu::ColorTargetState>> = key.colors[..key.color_count as usize]
             .iter()
             .enumerate()
             .map(|(i, format)| {
@@ -695,14 +827,12 @@ impl Gpu {
             return None;
         }
         self.pipelines.insert(key, pipeline.clone());
-        Some(pipeline)
+        self.draw_cache.current = Some((key, pipeline));
+        Some(())
     }
 
     fn buffer_slice<'a>(&'a self, r: &'a BufferRef) -> (&'a wgpu::Buffer, u64, u64) {
-        match r {
-            BufferRef::Gpu(b, offset) => (&b.buffer, *offset, b.size.saturating_sub(*offset)),
-            BufferRef::Transient(t) => (&self.chunks[t.chunk].buffer, t.offset, t.size),
-        }
+        slice_of(&self.chunks, r)
     }
 
     /// Mirrors wgpu's draw-time vertex and index range validation, which
@@ -710,10 +840,9 @@ impl Gpu {
     fn draw_in_bounds(&self, call: &DrawCall) -> bool {
         let mut vertex_limit = u64::MAX;
         let mut instance_limit = u64::MAX;
-        for (layout, buf) in call.vertex_layouts.iter().zip(&call.vertex_buffers) {
+        for ((layout, attributes), buf) in call.vertex_layouts.iter().zip(&call.vertex_buffers) {
             let (_, _, size) = self.buffer_slice(buf);
-            let last = layout
-                .attributes
+            let last = attributes
                 .iter()
                 .map(|a| a.offset as u64 + vertex_format(a.format).map_or(16, |f| f.size()))
                 .max()
@@ -750,6 +879,245 @@ impl Gpu {
         }
     }
 
+    fn sampled_view_key(&self, source: &TexSource) -> ViewKey {
+        match source {
+            TexSource::Texture {
+                dim,
+                base_level,
+                mip_count,
+                swizzle,
+                ..
+            } => ViewKey {
+                dim: Some(*dim),
+                base_level: *base_level,
+                levels: *mip_count,
+                base_layer: 0,
+                swizzle: if self.features.contains(wgpu::Features::TEXTURE_COMPONENT_SWIZZLE) {
+                    *swizzle
+                } else {
+                    IDENTITY_SWIZZLE
+                },
+            },
+            TexSource::Incomplete(dim, _) => ViewKey {
+                dim: Some(*dim),
+                base_level: 0,
+                levels: 1,
+                base_layer: 0,
+                swizzle: IDENTITY_SWIZZLE,
+            },
+        }
+    }
+
+    fn sampler_for(&mut self, t: &TextureBinding) -> &(wgpu::Sampler, u64) {
+        let non_filtering = t.unfilterable || matches!(t.source, TexSource::Incomplete(_, IncompleteKind::Sint | IncompleteKind::Uint));
+        self.sampler(t.sampler, non_filtering)
+    }
+
+    /// Builds the cache key and resource ids of group `g` of `call` into
+    /// `self.bind_groups`, and appends its dynamic offsets to `offsets`.
+    fn bind_group_key(&mut self, call: &DrawCall, g: u32, unfilterable: &[(u32, u32)], offsets: &mut Vec<u32>) -> Result<(), &'static str> {
+        let mut key = std::mem::take(&mut self.bind_groups.key);
+        let mut refs = std::mem::take(&mut self.bind_groups.refs);
+        key.clear();
+        refs.clear();
+        let result = self.fill_bind_group_key(call, g, unfilterable, offsets, &mut key, &mut refs);
+        self.bind_groups.key = key;
+        self.bind_groups.refs = refs;
+        result
+    }
+
+    fn fill_bind_group_key(
+        &mut self,
+        call: &DrawCall,
+        g: u32,
+        unfilterable: &[(u32, u32)],
+        offsets: &mut Vec<u32>,
+        key: &mut Vec<u64>,
+        refs: &mut Vec<u64>,
+    ) -> Result<(), &'static str> {
+        let align = self.limits.min_uniform_buffer_offset_alignment as u64;
+        key.push(call.program.id);
+        key.push(g as u64);
+        key.push(unfilterable.len() as u64);
+        key.extend(unfilterable.iter().map(|&(a, b)| (a as u64) << 32 | b as u64));
+        let chunks = &self.chunks;
+        let transient = |t: &Transient, size: u64, dynamic: bool, key: &mut Vec<u64>, refs: &mut Vec<u64>, offsets: &mut Vec<u32>| {
+            let chunk = &chunks[t.chunk];
+            if t.offset + size > chunk.buffer.size() {
+                return Err("uniform data past the end of its buffer");
+            }
+            key.push(chunk.id);
+            key.push(size);
+            refs.push(chunk.id);
+            if dynamic {
+                if t.offset % align != 0 || t.offset > u32::MAX as u64 {
+                    return Err("unaligned uniform data");
+                }
+                offsets.push(t.offset as u32);
+            } else {
+                key.push(t.offset);
+            }
+            Ok(())
+        };
+        let mut texture_ids: SmallVec<(usize, usize), 16> = SmallVec::new();
+        let mut sampler_ids: SmallVec<(usize, usize), 16> = SmallVec::new();
+        for &(binding, kind, dynamic) in &call.program.groups[g as usize].1 {
+            match kind {
+                BindingKind::DefaultBlock { size } => {
+                    let u = call.uniforms.as_ref().ok_or("missing default uniform block")?;
+                    transient(u, size as u64, dynamic, key, refs, offsets)?;
+                }
+                BindingKind::UniformBlock { index, .. } => {
+                    let u = call.uniform_blocks.get(index).ok_or("missing uniform block buffer")?;
+                    transient(u, u.size, dynamic, key, refs, offsets)?;
+                }
+                BindingKind::PointParams => {
+                    let u = call.point_params.as_ref().ok_or("missing point parameters")?;
+                    transient(u, 32, dynamic, key, refs, offsets)?;
+                }
+                BindingKind::TfParams => match &call.tf {
+                    Some(t) => transient(&t.params, 32, dynamic, key, refs, offsets)?,
+                    None => {
+                        key.extend([0, 0]);
+                        if dynamic {
+                            offsets.push(0);
+                        } else {
+                            key.push(0);
+                        }
+                    }
+                },
+                BindingKind::TfBuffer { index } => match call.tf.as_ref().and_then(|t| t.buffers.get(index)) {
+                    Some(b) => {
+                        key.extend([b.id, b.size]);
+                        refs.push(b.id);
+                    }
+                    None => key.extend([0, 0]),
+                },
+                BindingKind::Texture => {
+                    let t = call
+                        .textures
+                        .iter()
+                        .position(|t| t.texture_slot == (g, binding))
+                        .ok_or("unbound texture slot")?;
+                    texture_ids.push((key.len(), t));
+                    key.extend([0, 0, 0]);
+                }
+                BindingKind::Sampler => {
+                    let t = call
+                        .textures
+                        .iter()
+                        .position(|t| t.sampler_slot == (g, binding))
+                        .ok_or("unbound sampler slot")?;
+                    sampler_ids.push((key.len(), t));
+                    key.push(0);
+                }
+            }
+        }
+        for &(at, i) in &texture_ids {
+            let t = &call.textures[i];
+            let id = match &t.source {
+                TexSource::Texture { texture, .. } => {
+                    refs.push(texture.id);
+                    texture.id
+                }
+                TexSource::Incomplete(dim, kind) => self.incomplete_texture(*dim, *kind).id,
+            };
+            let v = self.sampled_view_key(&t.source);
+            let dim = match v.dim {
+                None => 0,
+                Some(TexDim::D2) => 1,
+                Some(TexDim::Cube) => 2,
+                Some(TexDim::D3) => 3,
+                Some(TexDim::D2Array) => 4,
+            };
+            let swizzle = v.swizzle.iter().enumerate().fold(0u64, |s, (i, c)| s | (*c as u64) << (3 * i));
+            key[at] = id;
+            key[at + 1] = v.base_level as u64 | (v.levels as u64) << 32;
+            key[at + 2] = dim | swizzle << 3 | (v.base_layer as u64) << 32;
+        }
+        for &(at, i) in &sampler_ids {
+            key[at] = self.sampler_for(&call.textures[i]).1;
+        }
+        Ok(())
+    }
+
+    /// Creates group `g` for `call`, recording an internal error on failure.
+    fn create_draw_group(&mut self, call: &DrawCall, g: u32, unfilterable: &[(u32, u32)]) -> Option<wgpu::BindGroup> {
+        let (layout, kinds) = &call.program.groups[g as usize];
+        let layout = if unfilterable.is_empty() {
+            layout.clone()
+        } else {
+            self.layout_variant(call.program, unfilterable).groups[g as usize].clone()
+        };
+        let mut views = Vec::new();
+        let mut samplers = Vec::new();
+        for &(binding, kind, _) in kinds {
+            match kind {
+                BindingKind::Texture => {
+                    let t = call.textures.iter().find(|t| t.texture_slot == (g, binding))?;
+                    let key = self.sampled_view_key(&t.source);
+                    views.push(match &t.source {
+                        TexSource::Texture { texture, .. } => texture.view(key),
+                        TexSource::Incomplete(dim, kind) => self.incomplete_texture(*dim, *kind).view(key),
+                    });
+                }
+                BindingKind::Sampler => {
+                    let t = call.textures.iter().find(|t| t.sampler_slot == (g, binding))?;
+                    samplers.push(self.sampler_for(t).0.clone());
+                }
+                _ => {}
+            }
+        }
+        let (tf_storage, tf_uniform) = self.tf_placeholders();
+        let (mut views_left, mut samplers_left) = (views.iter(), samplers.iter());
+        let mut entries = Vec::new();
+        for &(binding, kind, dynamic) in kinds {
+            let transient = |t: &Transient, size: u64| {
+                wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &self.chunks[t.chunk].buffer,
+                    offset: if dynamic { 0 } else { t.offset },
+                    size: std::num::NonZeroU64::new(size),
+                })
+            };
+            let resource = match kind {
+                BindingKind::DefaultBlock { size } => transient(call.uniforms.as_ref()?, size as u64),
+                BindingKind::UniformBlock { index, .. } => {
+                    let u = call.uniform_blocks.get(index)?;
+                    transient(u, u.size)
+                }
+                BindingKind::PointParams => transient(call.point_params.as_ref()?, 32),
+                BindingKind::TfBuffer { index } => match call.tf.as_ref().and_then(|t| t.buffers.get(index)) {
+                    Some(b) => wgpu::BindingResource::Buffer(b.buffer.as_entire_buffer_binding()),
+                    None => wgpu::BindingResource::Buffer(tf_storage.as_entire_buffer_binding()),
+                },
+                BindingKind::TfParams => match &call.tf {
+                    Some(t) => transient(&t.params, 32),
+                    None => wgpu::BindingResource::Buffer(tf_uniform.as_entire_buffer_binding()),
+                },
+                BindingKind::Texture => wgpu::BindingResource::TextureView(views_left.next()?),
+                BindingKind::Sampler => wgpu::BindingResource::Sampler(samplers_left.next()?),
+            };
+            entries.push(wgpu::BindGroupEntry { binding, resource });
+        }
+        let device = &self.dev.device;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &layout,
+            entries: &entries,
+        });
+        if let Some(err) = block_on(scope.pop()) {
+            self.internal_error(format!("bind group creation failed: {err}"));
+            return None;
+        }
+        Some(group)
+    }
+
+    /// Bind groups created, cache hits, and groups currently cached.
+    pub fn bind_group_stats(&self) -> (u64, u64, usize) {
+        (self.bind_groups.created, self.bind_groups.hits, self.bind_groups.len())
+    }
+
     pub fn draw(&mut self, call: &DrawCall) {
         if call.vertex_buffers.len() as u32 > self.limits.max_vertex_buffers {
             return self.internal_error("too many vertex buffers".into());
@@ -757,145 +1125,77 @@ impl Gpu {
         if !self.draw_in_bounds(call) {
             return;
         }
-        let mut unfilterable: Vec<(u32, u32)> = call
-            .textures
-            .iter()
-            .filter(|t| t.unfilterable)
-            .flat_map(|t| [t.texture_slot, t.sampler_slot])
-            .collect();
+        let mut unfilterable = std::mem::take(&mut self.draw_cache.unfilterable);
+        unfilterable.clear();
+        unfilterable.extend(call.textures.iter().filter(|t| t.unfilterable).flat_map(|t| [t.texture_slot, t.sampler_slot]));
         unfilterable.sort();
         unfilterable.dedup();
-        let Some(pipeline) = self.pipeline(call, &unfilterable) else {
-            return;
-        };
+        let drawn = self.draw_with(call, &unfilterable);
+        self.draw_cache.unfilterable = unfilterable;
+        drawn
+    }
 
-        let mut views = Vec::new();
-        let mut samplers = Vec::new();
+    fn draw_with(&mut self, call: &DrawCall, unfilterable: &[(u32, u32)]) {
+        if self.pipeline(call, unfilterable).is_none() {
+            return;
+        }
+
         for t in &call.textures {
-            let view = match &t.source {
-                TexSource::Texture {
-                    texture,
-                    dim,
-                    base_level,
-                    mip_count,
-                    swizzle,
-                } => {
-                    self.used.insert(texture.id);
-                    texture.view(ViewKey {
-                        dim: Some(*dim),
-                        base_level: *base_level,
-                        levels: *mip_count,
-                        base_layer: 0,
-                        swizzle: if self.features.contains(wgpu::Features::TEXTURE_COMPONENT_SWIZZLE) {
-                            *swizzle
-                        } else {
-                            IDENTITY_SWIZZLE
-                        },
-                    })
-                }
-                TexSource::Incomplete(dim, kind) => {
-                    let dim = *dim;
-                    self.incomplete_texture(dim, *kind).view(ViewKey {
-                        dim: Some(dim),
-                        base_level: 0,
-                        levels: 1,
-                        base_layer: 0,
-                        swizzle: IDENTITY_SWIZZLE,
-                    })
+            if let TexSource::Texture { texture, .. } = &t.source {
+                self.used.insert(texture.id);
+            }
+        }
+        let mut groups = std::mem::take(&mut self.draw_cache.groups);
+        let mut offsets = std::mem::take(&mut self.draw_cache.offsets);
+        let mut offset_ends = std::mem::take(&mut self.draw_cache.offset_ends);
+        groups.clear();
+        offsets.clear();
+        offset_ends.clear();
+        let ok = self.draw_groups(call, unfilterable, &mut groups, &mut offsets, &mut offset_ends);
+        if ok {
+            self.record_draw(call, &groups, &offsets, &offset_ends);
+            let p = &mut self.draw_cache.pass;
+            std::mem::swap(&mut p.groups, &mut groups);
+            std::mem::swap(&mut p.offsets, &mut offsets);
+            std::mem::swap(&mut p.offset_ends, &mut offset_ends);
+        }
+        self.draw_cache.groups = groups;
+        self.draw_cache.offsets = offsets;
+        self.draw_cache.offset_ends = offset_ends;
+    }
+
+    /// The bind groups of `call` and their dynamic offsets, `offset_ends`
+    /// giving the end of each group's offsets.
+    fn draw_groups(
+        &mut self,
+        call: &DrawCall,
+        unfilterable: &[(u32, u32)],
+        groups: &mut Vec<wgpu::BindGroup>,
+        offsets: &mut Vec<u32>,
+        offset_ends: &mut Vec<usize>,
+    ) -> bool {
+        for g in 0..call.program.groups.len() as u32 {
+            if let Err(msg) = self.bind_group_key(call, g, unfilterable, offsets) {
+                self.internal_error(msg.into());
+                return false;
+            }
+            offset_ends.push(offsets.len());
+            let group = match self.bind_groups.get() {
+                Some(group) => group,
+                None => {
+                    let Some(group) = self.create_draw_group(call, g, unfilterable) else {
+                        return false;
+                    };
+                    self.bind_groups.insert(&group);
+                    group
                 }
             };
-            views.push(view);
-            let non_filtering = t.unfilterable || matches!(t.source, TexSource::Incomplete(_, IncompleteKind::Sint | IncompleteKind::Uint));
-            samplers.push(self.sampler(t.sampler, non_filtering));
+            groups.push(group);
         }
+        true
+    }
 
-        let layouts: Vec<wgpu::BindGroupLayout> = if unfilterable.is_empty() {
-            call.program.groups.iter().map(|(l, _)| l.clone()).collect()
-        } else {
-            self.layout_variant(call.program, &unfilterable).groups.clone()
-        };
-        let (tf_storage, tf_uniform) = self.tf_placeholders();
-        let device = self.dev.device.clone();
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mut groups = Vec::new();
-        for (g, ((_, kinds), layout)) in call.program.groups.iter().zip(&layouts).enumerate() {
-            let g = g as u32;
-            let mut entries = Vec::new();
-            for &(binding, kind) in kinds {
-                let resource = match kind {
-                    BindingKind::DefaultBlock { size } => {
-                        let Some(u) = &call.uniforms else {
-                            drop(scope);
-                            return self.internal_error("missing default uniform block".into());
-                        };
-                        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &self.chunks[u.chunk].buffer,
-                            offset: u.offset,
-                            size: std::num::NonZeroU64::new(size as u64),
-                        })
-                    }
-                    BindingKind::UniformBlock { index, .. } => {
-                        let Some(u) = call.uniform_blocks.get(index) else {
-                            drop(scope);
-                            return self.internal_error("missing uniform block buffer".into());
-                        };
-                        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &self.chunks[u.chunk].buffer,
-                            offset: u.offset,
-                            size: std::num::NonZeroU64::new(u.size),
-                        })
-                    }
-                    BindingKind::PointParams => {
-                        let Some(u) = &call.point_params else {
-                            drop(scope);
-                            return self.internal_error("missing point parameters".into());
-                        };
-                        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &self.chunks[u.chunk].buffer,
-                            offset: u.offset,
-                            size: std::num::NonZeroU64::new(32),
-                        })
-                    }
-                    BindingKind::TfBuffer { index } => match call.tf.as_ref().and_then(|t| t.buffers.get(index)) {
-                        Some(b) => wgpu::BindingResource::Buffer(b.buffer.as_entire_buffer_binding()),
-                        None => wgpu::BindingResource::Buffer(tf_storage.as_entire_buffer_binding()),
-                    },
-                    BindingKind::TfParams => match &call.tf {
-                        Some(t) => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &self.chunks[t.params.chunk].buffer,
-                            offset: t.params.offset,
-                            size: std::num::NonZeroU64::new(32),
-                        }),
-                        None => wgpu::BindingResource::Buffer(tf_uniform.as_entire_buffer_binding()),
-                    },
-                    BindingKind::Texture => {
-                        let Some(i) = call.textures.iter().position(|t| t.texture_slot == (g, binding))
-                        else {
-                            drop(scope);
-                            return self.internal_error("unbound texture slot".into());
-                        };
-                        wgpu::BindingResource::TextureView(&views[i])
-                    }
-                    BindingKind::Sampler => {
-                        let Some(i) = call.textures.iter().position(|t| t.sampler_slot == (g, binding))
-                        else {
-                            drop(scope);
-                            return self.internal_error("unbound sampler slot".into());
-                        };
-                        wgpu::BindingResource::Sampler(&samplers[i])
-                    }
-                };
-                entries.push(wgpu::BindGroupEntry { binding, resource });
-            }
-            groups.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout,
-                entries: &entries,
-            }));
-        }
-        if let Some(err) = block_on(scope.pop()) {
-            return self.internal_error(format!("bind group creation failed: {err}"));
-        }
+    fn record_draw(&mut self, call: &DrawCall, groups: &[wgpu::BindGroup], offsets: &[u32], offset_ends: &[usize]) {
 
         for b in &call.vertex_buffers {
             if let BufferRef::Gpu(b, _) = b {
@@ -916,18 +1216,6 @@ impl Gpu {
         }
         self.set_target(&call.target);
         let query = self.prepare_occlusion_draw().filter(|_| !call.raster.discard);
-        let vertex_slices: Vec<_> = call
-            .vertex_buffers
-            .iter()
-            .map(|b| {
-                let (buf, off, size) = self.buffer_slice(b);
-                (buf.clone(), off, size)
-            })
-            .collect();
-        let index_slice = call.index.as_ref().map(|(b, f)| {
-            let (buf, off, size) = self.buffer_slice(b);
-            ((buf.clone(), off, size), *f)
-        });
         let max = self.limits.max_texture_dimension_2d as f32;
         let [vx, vy, vw, vh] = call.viewport;
         let vw = vw.clamp(0.0, max);
@@ -935,25 +1223,61 @@ impl Gpu {
         let vx = vx.clamp(-2.0 * max, 2.0 * max - 1.0 - vw);
         let vy = vy.clamp(-2.0 * max, 2.0 * max - 1.0 - vh);
         let [near, far] = call.depth_range;
+        let chunks = &self.chunks;
         let pass = self.pass.as_mut().unwrap();
-        pass.set_pipeline(&pipeline);
-        for (i, g) in groups.iter().enumerate() {
-            pass.set_bind_group(i as u32, g, &[]);
+        let (current, state) = (&self.draw_cache.current, &mut self.draw_cache.pass);
+        let (key, pipeline) = current.as_ref().unwrap();
+        if state.pipeline != Some(*key) {
+            pass.set_pipeline(pipeline);
+            state.pipeline = Some(*key);
         }
-        for (i, (buf, off, size)) in vertex_slices.iter().enumerate() {
-            pass.set_vertex_buffer(i as u32, buf.slice(*off..off + size));
+        let mut start = 0;
+        for (i, (g, &end)) in groups.iter().zip(offset_ends).enumerate() {
+            let group_offsets = &offsets[start..end];
+            let bound = state.groups.get(i).is_some_and(|b| b == g) && {
+                let bound_start = if i == 0 { 0 } else { state.offset_ends[i - 1] };
+                state.offsets[bound_start..state.offset_ends[i]] == *group_offsets
+            };
+            if !bound {
+                pass.set_bind_group(i as u32, g, group_offsets);
+            }
+            start = end;
         }
-        pass.set_viewport(vx, vy, vw, vh, near.min(far), far.max(near));
-        let [sx, sy, sw, sh] = call.scissor;
-        pass.set_scissor_rect(sx, sy, sw, sh);
-        pass.set_stencil_reference(call.stencil_reference);
-        let [r, g, b, a] = call.blend_constant;
-        pass.set_blend_constant(wgpu::Color {
-            r: r as f64,
-            g: g as f64,
-            b: b as f64,
-            a: a as f64,
-        });
+        for (i, b) in call.vertex_buffers.iter().enumerate() {
+            let id = buffer_id(chunks, b);
+            if state.vertex_buffers.get(i).copied().flatten() != Some(id) {
+                let (buf, off, size) = slice_of(chunks, b);
+                pass.set_vertex_buffer(i as u32, buf.slice(off..off + size));
+                while state.vertex_buffers.len() <= i {
+                    state.vertex_buffers.push(None);
+                }
+                state.vertex_buffers[i] = Some(id);
+            }
+        }
+        let viewport = [vx, vy, vw, vh, near.min(far), far.max(near)];
+        if state.viewport != Some(viewport) {
+            pass.set_viewport(vx, vy, vw, vh, near.min(far), far.max(near));
+            state.viewport = Some(viewport);
+        }
+        if state.scissor != Some(call.scissor) {
+            let [sx, sy, sw, sh] = call.scissor;
+            pass.set_scissor_rect(sx, sy, sw, sh);
+            state.scissor = Some(call.scissor);
+        }
+        if state.stencil_reference != Some(call.stencil_reference) {
+            pass.set_stencil_reference(call.stencil_reference);
+            state.stencil_reference = Some(call.stencil_reference);
+        }
+        if state.blend_constant != Some(call.blend_constant) {
+            let [r, g, b, a] = call.blend_constant;
+            pass.set_blend_constant(wgpu::Color {
+                r: r as f64,
+                g: g as f64,
+                b: b as f64,
+                a: a as f64,
+            });
+            state.blend_constant = Some(call.blend_constant);
+        }
         if let Some(q) = query {
             pass.begin_occlusion_query(q);
         }
@@ -966,14 +1290,19 @@ impl Gpu {
                 count,
                 base_vertex,
             } => {
-                let ((buf, off, size), format) = index_slice.unwrap();
-                pass.set_index_buffer(
-                    buf.slice(off..off + size),
-                    match format {
-                        IndexFormat::U16 => wgpu::IndexFormat::Uint16,
-                        IndexFormat::U32 => wgpu::IndexFormat::Uint32,
-                    },
-                );
+                let (b, format) = call.index.as_ref().unwrap();
+                let (id, off, size) = buffer_id(chunks, b);
+                if state.index != Some((id, off, size, *format)) {
+                    let (buf, off, size) = slice_of(chunks, b);
+                    pass.set_index_buffer(
+                        buf.slice(off..off + size),
+                        match format {
+                            IndexFormat::U16 => wgpu::IndexFormat::Uint16,
+                            IndexFormat::U32 => wgpu::IndexFormat::Uint32,
+                        },
+                    );
+                    state.index = Some((id, off, size, *format));
+                }
                 pass.draw_indexed(first..first + count, base_vertex, 0..call.instance_count);
             }
         }
@@ -1052,23 +1381,35 @@ impl Gpu {
             }
         };
         let layout = internal.clear_layout.clone();
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &self.chunks[uniforms.chunk].buffer,
-                    offset: uniforms.offset,
-                    size: std::num::NonZeroU64::new(64),
-                }),
-            }],
-        });
+        let chunk_id = self.chunks[uniforms.chunk].id;
+        self.bind_groups.begin();
+        self.bind_groups.key.extend([0, chunk_id]);
+        self.bind_groups.refs.push(chunk_id);
+        let group = match self.bind_groups.get() {
+            Some(group) => group,
+            None => {
+                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &self.chunks[uniforms.chunk].buffer,
+                            offset: 0,
+                            size: std::num::NonZeroU64::new(64),
+                        }),
+                    }],
+                });
+                self.bind_groups.insert(&group);
+                group
+            }
+        };
         self.set_target(target);
         self.ensure_pass();
+        self.draw_cache.new_pass();
         let pass = self.pass.as_mut().unwrap();
         pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &group, &[]);
+        pass.set_bind_group(0, &group, &[uniforms.offset as u32]);
         pass.set_viewport(0.0, 0.0, target.width as f32, target.height as f32, 0.0, 1.0);
         let [x, y, w, h] = ops.scissor;
         pass.set_scissor_rect(x, y, w, h);

@@ -38,17 +38,20 @@ mod etc;
 mod format;
 mod framebuffer;
 pub mod gl;
+mod hash;
 mod program;
 mod query;
 mod query_object;
 mod sampler;
+mod small_vec;
 mod state;
 mod store;
 mod texture;
 mod transform_feedback;
 mod vertex;
 
-pub use backend::{AdapterOptions, ContextError};
+pub use backend::{AdapterOptions, ContextError, PresentOutcome, WindowHandles};
+pub use raw_window_handle;
 pub use context::{
     ActiveInfo, ApiVersion, ClientMemory, Context, FramebufferConfig, ShaderPrecisionFormat,
 };

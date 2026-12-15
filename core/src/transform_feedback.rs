@@ -196,6 +196,7 @@ impl Context {
         for &k in &plan.buffers {
             if let Some(b) = self.buffers.get_mut(k) {
                 b.gpu_written = true;
+                b.forget_stream();
             }
         }
         if let Some(q) = &mut self.active_queries[2] {

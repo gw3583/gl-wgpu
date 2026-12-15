@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use crate::hash::FxHashMap;
 
 use crate::backend::types::{Channel, IncompleteKind, SamplerKey, TexDim, IDENTITY_SWIZZLE};
 use crate::backend::{Gpu, GpuTexture};
@@ -38,7 +38,7 @@ pub(crate) struct Texture {
     pub images: Vec<Vec<Option<LevelImage>>>,
     pub storage: Option<GpuTexture>,
     pub storage_base: u32,
-    pub orphans: HashMap<(u32, u32), GpuTexture>,
+    pub orphans: FxHashMap<(u32, u32), GpuTexture>,
 }
 
 /// Texture parameters added by ES 3.0 that sampler objects do not have.
@@ -97,7 +97,7 @@ impl Texture {
             images: vec![Vec::new(); faces],
             storage: None,
             storage_base: 0,
-            orphans: HashMap::new(),
+            orphans: Default::default(),
         }
     }
 
@@ -326,11 +326,21 @@ impl Texture {
         Some((base_level, q - base_level + 1))
     }
 
+    fn storage_fits(&self, base: u32, levels: u32) -> bool {
+        let base_image = self.image(0, base).unwrap();
+        self.fits_storage(0, base, &base_image)
+            && self.storage.as_ref().is_some_and(|s| s.levels - (base - self.storage_base) >= levels)
+    }
+
+    /// Whether `consolidate` has anything to do.
+    pub fn needs_consolidate(&self, base: u32, levels: u32) -> bool {
+        !self.orphans.is_empty() || !self.storage_fits(base, levels)
+    }
+
     /// Moves levels `base..base + levels` into one storage texture.
     pub fn consolidate(&mut self, gpu: &mut Gpu, base: u32, levels: u32) {
         let base_image = self.image(0, base).unwrap();
-        let fits = self.fits_storage(0, base, &base_image)
-            && self.storage.as_ref().is_some_and(|s| s.levels - (base - self.storage_base) >= levels);
+        let fits = self.storage_fits(base, levels);
         if !fits {
             self.reallocate(gpu, base, &base_image, None);
         }
@@ -388,6 +398,32 @@ pub(crate) enum PixelSource<'a> {
     /// A client address or, with an unpack buffer bound, an offset into it.
     At(usize),
 }
+
+/// Upload data checked by `Context::unpack_source`.
+enum UnpackSource<'a> {
+    /// An offset into an unpack buffer.
+    Buffer(Key, usize),
+    Client(usize),
+    Slice(&'a [u8]),
+}
+
+/// The first `len` bytes of `src`. Takes the context's fields rather than
+/// the context so that the texture and the GPU stay borrowable.
+fn unpack_bytes<'s>(
+    src: &UnpackSource<'s>,
+    buffers: &'s crate::store::Store<crate::buffer::Buffer>,
+    memory: &'s Option<Box<dyn crate::context::ClientMemory>>,
+    len: usize,
+) -> &'s [u8] {
+    match *src {
+        UnpackSource::Buffer(key, offset) => &buffers.get(key).unwrap().data[offset..offset + len],
+        UnpackSource::Client(address) => memory.as_ref().and_then(|m| m.read(address, len)).unwrap_or(&[]),
+        UnpackSource::Slice(p) => &p[..len],
+    }
+}
+
+/// Larger conversion buffers are freed after the upload.
+const MAX_KEPT_SCRATCH: usize = 16 << 20;
 
 /// Checks the ES 3.0 rules for copying from a read buffer of format `src`
 /// into an image of format `dst`.
@@ -498,6 +534,13 @@ impl Context {
     /// Fetches upload data: the client bytes or unpack buffer contents
     /// covering `layout`. `Ok(None)` for no data. Records the GL error.
     pub(crate) fn fetch_unpack(&mut self, source: PixelSource, layout: &ClientLayout, type_size: usize) -> Result<Option<Vec<u8>>, ()> {
+        let src = self.unpack_source(source, layout, type_size)?;
+        Ok(src.map(|s| unpack_bytes(&s, &self.buffers, &self.client_memory, layout.end).to_vec()))
+    }
+
+    /// Validates an upload source as `fetch_unpack` does, without copying
+    /// its bytes; `unpack_bytes` reads them.
+    fn unpack_source<'a>(&mut self, source: PixelSource<'a>, layout: &ClientLayout, type_size: usize) -> Result<Option<UnpackSource<'a>>, ()> {
         let unpack_buffer = self.bindings.pixel_unpack_buffer.filter(|_| self.es3);
         match source {
             PixelSource::At(offset) if unpack_buffer.is_some() => {
@@ -512,20 +555,18 @@ impl Context {
                     self.record_error(GlError::InvalidOperation);
                     return Err(());
                 }
-                Ok(Some(data[offset..offset + layout.end].to_vec()))
+                Ok(Some(UnpackSource::Buffer(key, offset)))
             }
             PixelSource::At(0) => Ok(None),
             PixelSource::At(address) => {
                 if layout.end == 0 {
                     return Ok(None);
                 }
-                match self.client_memory.as_ref().and_then(|m| m.read(address, layout.end)) {
-                    Some(d) => Ok(Some(d.to_vec())),
-                    None => {
-                        self.record_error(GlError::InvalidOperation);
-                        Err(())
-                    }
+                if self.client_memory.as_ref().and_then(|m| m.read(address, layout.end)).is_none() {
+                    self.record_error(GlError::InvalidOperation);
+                    return Err(());
                 }
+                Ok(Some(UnpackSource::Client(address)))
             }
             PixelSource::Slice(None) => Ok(None),
             PixelSource::Slice(Some(p)) => {
@@ -533,7 +574,7 @@ impl Context {
                     self.record_error(GlError::InvalidValue);
                     return Err(());
                 }
-                Ok(Some(p[..layout.end].to_vec()))
+                Ok(Some(UnpackSource::Slice(p)))
             }
         }
     }
@@ -663,10 +704,13 @@ impl Context {
         let Some(layout) = format::client_layout(w, h, d, format, ty, &store) else {
             return self.record_error(GlError::InvalidValue);
         };
-        let Ok(src) = self.fetch_unpack(pixels, &layout, type_size(ty)) else {
+        let Ok(src) = self.unpack_source(pixels, &layout, type_size(ty)) else {
             return;
         };
-        let data = src.map(|s| format::unpack(&s, &layout, (w, h, d), format, ty, &image_format));
+        if let Some(s) = &src {
+            let bytes = unpack_bytes(s, &self.buffers, &self.client_memory, layout.end);
+            format::unpack_into(bytes, &layout, (w, h, d), format, ty, &image_format, &mut self.upload_scratch);
+        }
         let image = LevelImage {
             width: width as u32,
             height: height as u32,
@@ -674,7 +718,14 @@ impl Context {
             format: image_format,
         };
         let t = self.textures.get_mut(key).unwrap();
-        t.define(&mut self.gpu, face, level as u32, image, data.as_deref());
+        t.define(&mut self.gpu, face, level as u32, image, src.as_ref().map(|_| &self.upload_scratch[..]));
+        self.trim_upload_scratch();
+    }
+
+    fn trim_upload_scratch(&mut self) {
+        if self.upload_scratch.capacity() > MAX_KEPT_SCRATCH {
+            self.upload_scratch = Vec::new();
+        }
     }
 
     /// Shared body of `glTexSubImage2D` and `glTexSubImage3D`.
@@ -728,7 +779,7 @@ impl Context {
         let Some(layout) = format::client_layout(w, h, d, format, ty, &store) else {
             return self.record_error(GlError::InvalidValue);
         };
-        let Ok(src) = self.fetch_unpack(pixels, &layout, type_size(ty)) else {
+        let Ok(src) = self.unpack_source(pixels, &layout, type_size(ty)) else {
             return;
         };
         if w == 0 || h == 0 || d == 0 {
@@ -737,9 +788,21 @@ impl Context {
         let Some(src) = src else {
             return;
         };
-        let data = format::unpack(&src, &layout, (w, h, d), format, ty, &image.format);
-        let origin = (offset.0 as u32, offset.1 as u32, offset.2 as u32);
-        self.write_image_region(key, face, level as u32, origin, (w as u32, h as u32, d as u32), &data);
+        let t = self.textures.get(key).unwrap();
+        let Some((gt, l, layer)) = t.location(face, level as u32) else {
+            return;
+        };
+        let origin = (offset.0 as u32, offset.1 as u32, offset.2 as u32 + layer);
+        let size = (w as u32, h as u32, d as u32);
+        let bytes = unpack_bytes(&src, &self.buffers, &self.client_memory, layout.end);
+        if format::unpack_is_copy(&layout, (w, h, d), format, ty, &image.format) {
+            let pitch = (layout.row_pitch as u32, format::unpack_rows_per_image(&layout, h, d) as u32);
+            self.gpu.write_texture_strided(gt, l, origin, size, pitch, &bytes[layout.start..layout.end]);
+        } else {
+            format::unpack_into(bytes, &layout, (w, h, d), format, ty, &image.format, &mut self.upload_scratch);
+            self.gpu.write_texture(gt, l, origin, size, &self.upload_scratch);
+            self.trim_upload_scratch();
+        }
     }
 
     fn write_image_region(&mut self, key: Key, face: u32, level: u32, origin: (u32, u32, u32), size: (u32, u32, u32), data: &[u8]) {
@@ -1488,8 +1551,10 @@ impl Context {
         let t = self.textures.get(key)?;
         let sampler = self.unit_sampler(unit, t);
         let (base, levels) = t.completeness(&sampler, !self.es3)?;
-        let t = self.textures.get_mut(key)?;
-        t.consolidate(&mut self.gpu, base, levels);
+        if t.needs_consolidate(base, levels) {
+            let t = self.textures.get_mut(key)?;
+            t.consolidate(&mut self.gpu, base, levels);
+        }
         Some((key, base, levels))
     }
 }

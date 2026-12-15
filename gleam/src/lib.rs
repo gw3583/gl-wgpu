@@ -9,7 +9,8 @@ use std::cell::{Cell, RefCell, RefMut};
 use std::os::raw::{c_int, c_void};
 use std::rc::Rc;
 
-use gl_wgpu_core::{AdapterOptions, ApiVersion, ClientMemory, Context, ContextError, FramebufferConfig, GlError};
+use gl_wgpu_core::raw_window_handle::{RawDisplayHandle, RawWindowHandle};
+use gl_wgpu_core::{AdapterOptions, ApiVersion, ClientMemory, Context, ContextError, FramebufferConfig, GlError, PresentOutcome, WindowHandles};
 use gleam::gl::*;
 
 pub use gl_wgpu_core as core;
@@ -43,6 +44,10 @@ pub struct GlWgpu {
     /// with the entry point that caused it.
     log: bool,
     pending_error: Cell<u32>,
+    /// Whether `GL_EXT_disjoint_timer_query` is advertised. Without it the
+    /// EXT-only query entry points do nothing, as `gleam::GlesFns` does
+    /// when the driver lacks them.
+    timer_query: bool,
     internal_errors: Cell<u64>,
     uncaptured_errors: Cell<u64>,
     /// Lines printed per (kind, entry point); repeats beyond `LOG_REPEATS` are dropped.
@@ -74,23 +79,72 @@ impl GlWgpu {
     /// chosen by `GL_WGPU_ADAPTER` (`AdapterOptions::from_env`).
     pub fn new(width: i32, height: i32) -> Result<Rc<GlWgpu>, ContextError> {
         let options = AdapterOptions::from_env();
-        let mut ctx = Context::new_with_version(&options, Some(&framebuffer_config(width, height)), ApiVersion::Es3)?;
+        let ctx = Context::new_with_version(&options, Some(&framebuffer_config(width, height)), ApiVersion::Es3)?;
+        Ok(Self::wrap(ctx))
+    }
+
+    /// Like `new`, but the default framebuffer is shown in a native window
+    /// by [`GlWgpu::present`], on an adapter that can present to it.
+    ///
+    /// # Safety
+    ///
+    /// The handles must be valid and stay valid until the returned context
+    /// and every clone of it are dropped.
+    pub unsafe fn new_with_window(
+        display: RawDisplayHandle,
+        window: RawWindowHandle,
+        width: i32,
+        height: i32,
+    ) -> Result<Rc<GlWgpu>, ContextError> {
+        let options = AdapterOptions::from_env();
+        let handles = WindowHandles { display, window };
+        // SAFETY: forwarded to the caller.
+        let mut ctx = unsafe {
+            Context::new_with_window(&options, handles, &framebuffer_config(width, height), ApiVersion::Es3)?
+        };
+        ctx.resize_window(width.max(0) as u32, height.max(0) as u32)?;
+        Ok(Self::wrap(ctx))
+    }
+
+    fn wrap(mut ctx: Context) -> Rc<GlWgpu> {
         eprintln!("gl-wgpu-gleam: adapter {}", ctx.adapter_info());
         ctx.set_client_memory(Some(Box::new(RawClientMemory)));
-        Ok(Rc::new(GlWgpu {
+        let timer_query = ctx
+            .get_string(EXTENSIONS)
+            .is_some_and(|e| e.split(' ').any(|e| e == "GL_EXT_disjoint_timer_query"));
+        Rc::new(GlWgpu {
+            timer_query,
             ctx: RefCell::new(ctx),
             log: std::env::var_os("GL_WGPU_GLEAM_LOG").is_some(),
             pending_error: Cell::new(0),
             internal_errors: Cell::new(0),
             uncaptured_errors: Cell::new(0),
             logged: RefCell::default(),
-        }))
+        })
     }
 
-    /// Replaces the default framebuffer with one of the new size. Contents
-    /// are discarded unless the size is unchanged.
+    /// Replaces the default framebuffer with one of the new size, and
+    /// resizes the window surface if there is one. Contents are discarded
+    /// unless the size is unchanged. With a window, a zero size suspends
+    /// presenting.
     pub fn resize(&self, width: i32, height: i32) -> Result<(), ContextError> {
-        self.ctx.borrow_mut().set_default_framebuffer(Some(&framebuffer_config(width, height)))
+        let mut ctx = self.ctx.borrow_mut();
+        if ctx.has_window() {
+            return ctx.resize_window(width.max(0) as u32, height.max(0) as u32);
+        }
+        ctx.set_default_framebuffer(Some(&framebuffer_config(width, height)))
+    }
+
+    /// `eglSwapInterval` for the window: 0 does not wait for the display when
+    /// the surface allows it. Without a window this does nothing.
+    pub fn set_swap_interval(&self, interval: u32) {
+        self.ctx.borrow_mut().set_swap_interval(interval)
+    }
+
+    /// Shows the default framebuffer in the window. Without a window this
+    /// does nothing and returns `PresentOutcome::NoSurface`.
+    pub fn present(&self) -> PresentOutcome {
+        self.call("present", |ctx| ctx.present())
     }
 
     /// The underlying context, for embedders that need more than `Gl`.
@@ -258,10 +312,7 @@ impl Gl for GlWgpu {
     forward! {
         fn begin_query(&self, target: GLenum, id: GLuint) => |c| c.begin_query(target, id);
         fn end_query(&self, target: GLenum) => |c| c.end_query(target);
-        fn get_query_object_iv(&self, id: GLuint, pname: GLenum) -> i32 => |c| c.get_query_objectuiv(id, pname).unwrap_or(0) as i32;
         fn get_query_object_uiv(&self, id: GLuint, pname: GLenum) -> u32 => |c| c.get_query_objectuiv(id, pname).unwrap_or(0);
-        fn get_query_object_i64v(&self, id: GLuint, pname: GLenum) -> i64 => |c| c.get_query_objectuiv(id, pname).unwrap_or(0) as i64;
-        fn get_query_object_ui64v(&self, id: GLuint, pname: GLenum) -> u64 => |c| c.get_query_objectuiv(id, pname).unwrap_or(0) as u64;
         fn delete_queries(&self, queries: &[GLuint]) => |c| c.delete_queries(queries.len() as i32, queries);
         fn delete_vertex_arrays(&self, vertex_arrays: &[GLuint]) => |c| c.delete_vertex_arrays(vertex_arrays.len() as i32, vertex_arrays);
         fn delete_buffers(&self, buffers: &[GLuint]) => |c| c.delete_buffers(buffers.len() as i32, buffers);
@@ -558,6 +609,33 @@ impl Gl for GlWgpu {
         }
     }
 
+    fn get_query_object_iv(&self, id: GLuint, pname: GLenum) -> i32 {
+        if !self.timer_query {
+            return self.call("get_query_object_iv", |c| c.get_query_objectuiv(id, pname).unwrap_or(0).min(i32::MAX as u32) as i32);
+        }
+        self.call("get_query_object_iv", |c| c.get_query_objectiv_ext(id, pname).unwrap_or(0))
+    }
+
+    fn get_query_object_i64v(&self, id: GLuint, pname: GLenum) -> i64 {
+        if !self.timer_query {
+            return 0;
+        }
+        self.call("get_query_object_i64v", |c| c.get_query_objecti64v_ext(id, pname).unwrap_or(0))
+    }
+
+    fn get_query_object_ui64v(&self, id: GLuint, pname: GLenum) -> u64 {
+        if !self.timer_query {
+            return 0;
+        }
+        self.call("get_query_object_ui64v", |c| c.get_query_objectui64v_ext(id, pname).unwrap_or(0))
+    }
+
+    fn query_counter(&self, id: GLuint, target: GLenum) {
+        if self.timer_query {
+            self.call("query_counter", |c| c.query_counter_ext(id, target))
+        }
+    }
+
     fn get_error(&self) -> GLenum {
         let pending = self.pending_error.replace(NO_ERROR);
         let e = self.ctx.borrow_mut().get_error();
@@ -584,7 +662,6 @@ impl Gl for GlWgpu {
         fn map_buffer(&self, target: GLenum, access: GLbitfield) -> *mut c_void;
         fn tex_buffer(&self, target: GLenum, internal_format: GLenum, buffer: GLuint);
         fn gen_vertex_arrays_apple(&self, n: GLsizei) -> Vec<GLuint>;
-        fn query_counter(&self, id: GLuint, target: GLenum);
         fn delete_vertex_arrays_apple(&self, vertex_arrays: &[GLuint]);
         fn bind_vertex_array_apple(&self, vao: GLuint);
         fn bind_vertex_buffer(&self, binding_index: GLuint, buffer: GLuint, offset: GLintptr, stride: GLint);

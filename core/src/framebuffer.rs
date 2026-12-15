@@ -209,16 +209,33 @@ fn default_format(d: &DefaultFramebuffer) -> ImageFormat {
     format::sized_format(if d.config.alpha_bits > 0 { gl::RGBA8 } else { gl::RGB8 }).unwrap()
 }
 
+/// What the completeness of the bound draw framebuffer depends on: it is
+/// unchanged while this is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TargetStamp {
+    framebuffer: Key,
+    framebuffers: u64,
+    textures: u64,
+    renderbuffers: u64,
+}
+
+/// The completeness status of the draw framebuffer as of a stamp.
+pub(crate) type StatusCache = std::cell::Cell<Option<(TargetStamp, u32)>>;
+
 /// The render target for the bound draw framebuffer, or the completeness
 /// status if it is not complete.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_target<'a>(
-    fb: Option<&'a Framebuffer>,
+    fb_key: Option<Key>,
+    framebuffers: &'a Store<Framebuffer>,
     textures: &'a Store<Texture>,
     renderbuffers: &'a Store<Renderbuffer>,
     default: Option<&'a DefaultFramebuffer>,
     default_draw_buffer: u32,
     es3: bool,
+    status_cache: &StatusCache,
 ) -> Result<Target<'a>, u32> {
+    let fb = fb_key.and_then(|k| framebuffers.get(k));
     let Some(fb) = fb else {
         let Some(d) = default else {
             return Err(gl::FRAMEBUFFER_UNSUPPORTED);
@@ -230,7 +247,7 @@ pub(crate) fn resolve_target<'a>(
             alpha_masked: d.config.alpha_bits == 0,
         });
         return Ok(Target {
-            colors: if color.is_some() { vec![color] } else { Vec::new() },
+            colors: color.into_iter().map(Some).collect(),
             depth_stencil: d.depth_stencil.as_ref().map(|t| Attachment {
                 texture: t,
                 level: 0,
@@ -244,7 +261,20 @@ pub(crate) fn resolve_target<'a>(
             samples: d.color.samples,
         });
     };
-    let s = status(fb, textures, renderbuffers, es3);
+    let stamp = TargetStamp {
+        framebuffer: fb_key.unwrap(),
+        framebuffers: framebuffers.mutations(),
+        textures: textures.mutations(),
+        renderbuffers: renderbuffers.mutations(),
+    };
+    let s = match status_cache.get() {
+        Some((st, s)) if st == stamp => s,
+        _ => {
+            let s = status(fb, textures, renderbuffers, es3);
+            status_cache.set(Some((stamp, s)));
+            s
+        }
+    };
     if s != gl::FRAMEBUFFER_COMPLETE {
         return Err(s);
     }
@@ -264,7 +294,7 @@ pub(crate) fn resolve_target<'a>(
             alpha_masked: !img.format.components.alpha,
         })
     };
-    let mut colors: Vec<Option<Attachment<'a>>> = fb
+    let mut colors: crate::small_vec::SmallVec<Option<Attachment<'a>>, 8> = fb
         .draw_buffers
         .iter()
         .enumerate()
@@ -368,12 +398,14 @@ macro_rules! read_source_of {
 macro_rules! draw_target_of {
     ($ctx:expr) => {
         $crate::framebuffer::resolve_target(
-            $ctx.bindings.framebuffer.and_then(|k| $ctx.framebuffers.get(k)),
+            $ctx.bindings.framebuffer,
+            &$ctx.framebuffers,
             &$ctx.textures,
             &$ctx.renderbuffers,
             $ctx.default_fb.as_ref(),
             $ctx.default_draw_buffer,
             $ctx.es3,
+            &$ctx.draw_status,
         )
     };
 }
@@ -411,14 +443,7 @@ impl Context {
 
     /// The bound draw framebuffer's render target.
     pub(crate) fn draw_target(&self) -> Result<Target<'_>, u32> {
-        resolve_target(
-            self.current_framebuffer(),
-            &self.textures,
-            &self.renderbuffers,
-            self.default_fb.as_ref(),
-            self.default_draw_buffer,
-            self.es3,
-        )
+        draw_target_of!(self)
     }
 
     /// The read framebuffer's read buffer, `Ok(None)` for `GL_NONE` or a
